@@ -41,8 +41,9 @@ import asyncio
 import hashlib
 import json
 import secrets
-import sqlite3
 import time
+import urllib.error
+import urllib.request
 from collections import defaultdict, deque
 from typing import Any, Deque, Dict, List, Optional
 
@@ -58,7 +59,12 @@ from pydantic import BaseModel
 
 ADMIN_USERNAME = "eurobass"
 ADMIN_PASSWORD = "sosal"
-DB_FILE = STORAGE_DIR / "parser.db"
+DATA_FILE = STORAGE_DIR / "data.json"
+REDIS_STATE_KEY = "parser_discord_stage_state_v1"
+
+DEFAULT_UPSTASH_URL = "https://pet-cougar-227199.upstash.io"
+DEFAULT_UPSTASH_TOKEN = "gQAAAAAAA3d_AAIgcDJkODllODE4OTA5NWU0M2UwYmIxYzZkOTQ4OGQzMDljNA"
+
 SESSION_COOKIE_NAME = "parser_session"
 SESSION_TTL_SECONDS = 86400 * 7
 
@@ -143,8 +149,71 @@ def verify_password(password: str, stored_hash: str) -> bool:
 
 
 # ==============================================================================
-# ХРАНИЛИЩЕ (SQLITE) И ПРОФИЛИ ПОЛЬЗОВАТЕЛЕЙ
+# ХРАНИЛИЩЕ (UPSTASH REDIS + ФАЙЛОВЫЙ ФОЛБЭК) И ПРОФИЛИ ПОЛЬЗОВАТЕЛЕЙ
 # ==============================================================================
+
+def _get_redis_config() -> Optional[tuple[str, str]]:
+    url = (
+        os.environ.get("UPSTASH_REDIS_REST_URL")
+        or os.environ.get("KV_REST_API_URL")
+        or DEFAULT_UPSTASH_URL
+    ).strip().rstrip("/")
+    token = (
+        os.environ.get("UPSTASH_REDIS_REST_TOKEN")
+        or os.environ.get("KV_REST_API_TOKEN")
+        or DEFAULT_UPSTASH_TOKEN
+    ).strip()
+    if url and token:
+        return url, token
+    return None
+
+
+def _redis_get_json(key: str) -> Optional[Any]:
+    cfg = _get_redis_config()
+    if not cfg:
+        return None
+    url, token = cfg
+    req = urllib.request.Request(
+        f"{url}/get/{key}",
+        headers={"Authorization": f"Bearer {token}"},
+        method="GET"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            raw = resp.read().decode("utf-8")
+            payload = json.loads(raw) if raw else {}
+            result = payload.get("result")
+            if result is None:
+                return None
+            if isinstance(result, str):
+                return json.loads(result)
+            return result
+    except (urllib.error.URLError, TimeoutError, ValueError, Exception):
+        return None
+
+
+def _redis_set_json(key: str, value: Any) -> bool:
+    cfg = _get_redis_config()
+    if not cfg:
+        return False
+    url, token = cfg
+    encoded_val = json.dumps(value, ensure_ascii=False)
+    body = json.dumps(["SET", key, encoded_val], ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json"
+        },
+        method="POST"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            return 200 <= resp.status < 300
+    except (urllib.error.URLError, TimeoutError, Exception):
+        return False
+
 
 def _default_data() -> Dict[str, Any]:
     return {
@@ -155,21 +224,6 @@ def _default_data() -> Dict[str, Any]:
         "blacklist": [],
         "parses_total": 0
     }
-
-
-def _db_connect() -> sqlite3.Connection:
-    STORAGE_DIR.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(DB_FILE), timeout=15)
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS app_state (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
-            payload TEXT NOT NULL
-        )
-        """
-    )
-    conn.commit()
-    return conn
 
 
 def _normalize_data(raw: Any) -> Dict[str, Any]:
@@ -195,39 +249,38 @@ def _normalize_data(raw: Any) -> Dict[str, Any]:
 
 def save_storage(data: Dict[str, Any]) -> None:
     normalized = _normalize_data(data)
-    raw_json = json.dumps(normalized, ensure_ascii=False)
-    conn = _db_connect()
+    _redis_set_json(REDIS_STATE_KEY, normalized)
     try:
-        conn.execute(
-            """
-            INSERT INTO app_state (id, payload) VALUES (1, ?)
-            ON CONFLICT(id) DO UPDATE SET payload = excluded.payload
-            """,
-            (raw_json,)
-        )
-        conn.commit()
-    finally:
-        conn.close()
+        STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+        temp_file = STORAGE_DIR / f"data_{secrets.token_hex(6)}.json.tmp"
+        with open(temp_file, "w", encoding="utf-8") as f:
+            json.dump(normalized, f, ensure_ascii=False, indent=2)
+        os.replace(temp_file, DATA_FILE)
+    except Exception:
+        pass
 
 
 def init_storage() -> Dict[str, Any]:
     default_data = _default_data()
-    conn = _db_connect()
-    try:
-        cur = conn.execute("SELECT payload FROM app_state WHERE id = 1")
-        row = cur.fetchone()
-        if not row or not row[0]:
+    redis_data = _redis_get_json(REDIS_STATE_KEY)
+    if isinstance(redis_data, dict):
+        return _normalize_data(redis_data)
+
+    if not DATA_FILE.exists():
+        try:
             save_storage(default_data)
-            return default_data
-        parsed = json.loads(row[0])
-        normalized = _normalize_data(parsed)
-        if isinstance(parsed, dict) and isinstance(parsed.get("profiles"), list) and parsed["profiles"]:
-            save_storage(normalized)
+        except Exception:
+            pass
+        return default_data
+    try:
+        with open(DATA_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        normalized = _normalize_data(raw)
+        if _get_redis_config():
+            _redis_set_json(REDIS_STATE_KEY, normalized)
         return normalized
     except Exception:
         return default_data
-    finally:
-        conn.close()
 
 
 def get_user_profiles(data: Dict[str, Any], username: str) -> List[Dict[str, Any]]:
