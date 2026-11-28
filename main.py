@@ -372,6 +372,74 @@ def _extract_members(guild_obj: Dict[str, Any], target_map: Dict[str, Dict[str, 
             target_map[uid] = merged
 
 
+def _ingest_member_list_entry(
+    entry: Any,
+    stage_channel_id: str,
+    voice_states_map: Dict[str, Dict[str, Any]],
+    members_map: Dict[str, Dict[str, Any]]
+) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    member_obj = entry.get("member") if isinstance(entry.get("member"), dict) else entry
+    if not isinstance(member_obj, dict):
+        return False
+    user_obj = member_obj.get("user") if isinstance(member_obj.get("user"), dict) else {}
+    uid = str(user_obj.get("id") or member_obj.get("user_id") or entry.get("id") or "").strip()
+    if not uid or not uid.isdigit():
+        return False
+
+    m_copy = dict(member_obj)
+    if not isinstance(m_copy.get("user"), dict) or not m_copy["user"].get("id"):
+        merged_u = dict(user_obj)
+        merged_u["id"] = uid
+        m_copy["user"] = merged_u
+    _extract_members({"members": [m_copy]}, members_map)
+
+    prev_vs = voice_states_map.get(uid, {})
+    merged_vs = {
+        **prev_vs,
+        "user_id": uid,
+        "channel_id": prev_vs.get("channel_id") or stage_channel_id,
+    }
+    if "request_to_speak_timestamp" in entry and entry.get("request_to_speak_timestamp"):
+        merged_vs["request_to_speak_timestamp"] = entry["request_to_speak_timestamp"]
+    voice_states_map[uid] = merged_vs
+    return True
+
+
+def _extract_member_list_update(
+    data: Dict[str, Any],
+    stage_channel_id: str,
+    voice_states_map: Dict[str, Dict[str, Any]],
+    members_map: Dict[str, Dict[str, Any]]
+) -> bool:
+    added_any = False
+
+    ops = data.get("ops")
+    if isinstance(ops, list):
+        for op_item in ops:
+            if not isinstance(op_item, dict):
+                continue
+            op_name = str(op_item.get("op") or "").upper()
+            if op_name == "SYNC":
+                for row in op_item.get("items") or []:
+                    if _ingest_member_list_entry(row, stage_channel_id, voice_states_map, members_map):
+                        added_any = True
+            elif op_name in ("INSERT", "UPDATE"):
+                if "item" in op_item:
+                    if _ingest_member_list_entry(op_item.get("item"), stage_channel_id, voice_states_map, members_map):
+                        added_any = True
+                for row in op_item.get("items") or []:
+                    if _ingest_member_list_entry(row, stage_channel_id, voice_states_map, members_map):
+                        added_any = True
+
+    for row in data.get("items") or []:
+        if _ingest_member_list_entry(row, stage_channel_id, voice_states_map, members_map):
+            added_any = True
+
+    return added_any
+
+
 def _is_hand_raised(vs: Dict[str, Any]) -> bool:
     rts = vs.get("request_to_speak_timestamp")
     if rts is not None and str(rts).strip() != "":
@@ -484,9 +552,9 @@ async def parse_stage_channel(
         except Exception:
             pass
 
-    self_user_id: Optional[str] = None
     gateway_error: Optional[str] = None
     events_seen: List[str] = []
+    channel_ranges = [[0, 99], [100, 199], [200, 299], [300, 399]]
 
     try:
         async with websockets.connect(
@@ -565,7 +633,10 @@ async def parse_stage_channel(
                             "typing": False,
                             "activities": False,
                             "threads": False,
-                            "guild_subscriptions": True
+                            "guild_subscriptions": True,
+                            "channels": {
+                                stage_channel_id: channel_ranges
+                            }
                         }
                     }))
                 except Exception:
@@ -605,7 +676,7 @@ async def parse_stage_channel(
                         pass
 
             try:
-                while time.time() - start_ts < 25:
+                while time.time() - start_ts < 28:
                     now = time.time()
                     if not sub_sent and (now - start_ts >= 1.0):
                         await send_subscriptions()
@@ -614,13 +685,13 @@ async def parse_stage_channel(
                         raw_msg = await asyncio.wait_for(ws.recv(), timeout=1.0)
                     except asyncio.TimeoutError:
                         await request_missing_members()
-                        if sub_sent_at and (now - sub_sent_at >= 6.5):
-                            recent_activity = (last_voice_update_at > 0 and (now - last_voice_update_at) < 2.0)
+                        if sub_sent_at and (now - sub_sent_at >= 7.5):
+                            recent_activity = (last_voice_update_at > 0 and (now - last_voice_update_at) < 2.2)
                             all_members_ready = all(
                                 (uid in members_map and "roles" in members_map[uid])
                                 for uid in voice_states_map
                             )
-                            if not recent_activity and (not voice_states_map or all_members_ready or (now - sub_sent_at >= 12.0)):
+                            if not recent_activity and (not voice_states_map or all_members_ready or (now - sub_sent_at >= 14.0)):
                                 break
                         continue
 
@@ -644,9 +715,6 @@ async def parse_stage_channel(
                         break
 
                     if event_type == "READY" and isinstance(data, dict):
-                        u_self = data.get("user") or {}
-                        if u_self.get("id"):
-                            self_user_id = str(u_self.get("id"))
                         for g in data.get("guilds", []) or []:
                             if isinstance(g, dict) and str(g.get("id") or "") == guild_id:
                                 guild_found = True
@@ -668,6 +736,15 @@ async def parse_stage_channel(
                                 last_voice_update_at = time.time()
                             await send_subscriptions(force=True)
                             await request_missing_members()
+
+                    elif event_type == "GUILD_MEMBER_LIST_UPDATE" and isinstance(data, dict):
+                        if str(data.get("guild_id") or "") == guild_id:
+                            ch_upd = str(data.get("channel_id") or "").strip()
+                            if not ch_upd or ch_upd == stage_channel_id:
+                                guild_found = True
+                                if _extract_member_list_update(data, stage_channel_id, voice_states_map, members_map):
+                                    last_voice_update_at = time.time()
+                                    await request_missing_members()
 
                     elif event_type == "VOICE_STATE_UPDATE" and isinstance(data, dict):
                         if str(data.get("guild_id") or "") == guild_id:
@@ -696,13 +773,13 @@ async def parse_stage_channel(
                             if f"({data.get('topic')})" not in channel_name:
                                 channel_name = f"{channel_name} ({data.get('topic')})"
 
-                    if sub_sent_at and (time.time() - sub_sent_at >= 6.5):
-                        recent_activity = (last_voice_update_at > 0 and (time.time() - last_voice_update_at) < 2.0)
+                    if sub_sent_at and (time.time() - sub_sent_at >= 7.5):
+                        recent_activity = (last_voice_update_at > 0 and (time.time() - last_voice_update_at) < 2.2)
                         all_members_ready = all(
                             (uid in members_map and "roles" in members_map[uid])
                             for uid in voice_states_map
                         )
-                        if not recent_activity and (not voice_states_map or all_members_ready or (time.time() - sub_sent_at >= 12.0)):
+                        if not recent_activity and (not voice_states_map or all_members_ready or (time.time() - sub_sent_at >= 14.0)):
                             break
             finally:
                 if sub_sent:
@@ -733,18 +810,30 @@ async def parse_stage_channel(
     except websockets.exceptions.WebSocketException as e:
         raise ValueError(f"Ошибка WebSocket-подключения к Discord Gateway: {e}")
 
-    async with aiohttp.ClientSession() as session:
-        for uid in list(voice_states_map.keys()):
-            if uid in blacklist_set:
-                continue
-            member_entry = members_map.get(uid)
-            has_roles = isinstance(member_entry, dict) and isinstance(member_entry.get("roles"), list)
-            has_user = isinstance(member_entry, dict) and isinstance(member_entry.get("user"), dict) and bool(member_entry["user"].get("username") or member_entry["user"].get("global_name"))
-            if not has_roles or not has_user:
-                fetched = await _fetch_member_rest(session, guild_id, uid, headers)
-                if isinstance(fetched, dict):
-                    _extract_members({"members": [fetched]}, members_map)
-                await asyncio.sleep(0.1)
+    missing_uids: List[str] = []
+    for uid in voice_states_map.keys():
+        if uid in blacklist_set:
+            continue
+        member_entry = members_map.get(uid)
+        has_roles = isinstance(member_entry, dict) and isinstance(member_entry.get("roles"), list)
+        has_user = (
+            isinstance(member_entry, dict)
+            and isinstance(member_entry.get("user"), dict)
+            and bool(member_entry["user"].get("username") or member_entry["user"].get("global_name"))
+        )
+        if not has_roles or not has_user:
+            missing_uids.append(uid)
+
+    if missing_uids:
+        sem = asyncio.Semaphore(6)
+        async with aiohttp.ClientSession() as session:
+            async def _load_one(target_uid: str):
+                async with sem:
+                    fetched = await _fetch_member_rest(session, guild_id, target_uid, headers)
+                    if isinstance(fetched, dict):
+                        _extract_members({"members": [fetched]}, members_map)
+
+            await asyncio.gather(*(_load_one(u) for u in missing_uids[:120]))
 
     with_role_lines: List[str] = []
     whitelist_lines: List[str] = []
