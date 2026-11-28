@@ -372,74 +372,6 @@ def _extract_members(guild_obj: Dict[str, Any], target_map: Dict[str, Dict[str, 
             target_map[uid] = merged
 
 
-def _ingest_member_list_entry(
-    entry: Any,
-    stage_channel_id: str,
-    voice_states_map: Dict[str, Dict[str, Any]],
-    members_map: Dict[str, Dict[str, Any]]
-) -> bool:
-    if not isinstance(entry, dict):
-        return False
-    member_obj = entry.get("member") if isinstance(entry.get("member"), dict) else entry
-    if not isinstance(member_obj, dict):
-        return False
-    user_obj = member_obj.get("user") if isinstance(member_obj.get("user"), dict) else {}
-    uid = str(user_obj.get("id") or member_obj.get("user_id") or entry.get("id") or "").strip()
-    if not uid or not uid.isdigit():
-        return False
-
-    m_copy = dict(member_obj)
-    if not isinstance(m_copy.get("user"), dict) or not m_copy["user"].get("id"):
-        merged_u = dict(user_obj)
-        merged_u["id"] = uid
-        m_copy["user"] = merged_u
-    _extract_members({"members": [m_copy]}, members_map)
-
-    prev_vs = voice_states_map.get(uid, {})
-    merged_vs = {
-        **prev_vs,
-        "user_id": uid,
-        "channel_id": prev_vs.get("channel_id") or stage_channel_id,
-    }
-    if "request_to_speak_timestamp" in entry and entry.get("request_to_speak_timestamp"):
-        merged_vs["request_to_speak_timestamp"] = entry["request_to_speak_timestamp"]
-    voice_states_map[uid] = merged_vs
-    return True
-
-
-def _extract_member_list_update(
-    data: Dict[str, Any],
-    stage_channel_id: str,
-    voice_states_map: Dict[str, Dict[str, Any]],
-    members_map: Dict[str, Dict[str, Any]]
-) -> bool:
-    added_any = False
-
-    ops = data.get("ops")
-    if isinstance(ops, list):
-        for op_item in ops:
-            if not isinstance(op_item, dict):
-                continue
-            op_name = str(op_item.get("op") or "").upper()
-            if op_name == "SYNC":
-                for row in op_item.get("items") or []:
-                    if _ingest_member_list_entry(row, stage_channel_id, voice_states_map, members_map):
-                        added_any = True
-            elif op_name in ("INSERT", "UPDATE"):
-                if "item" in op_item:
-                    if _ingest_member_list_entry(op_item.get("item"), stage_channel_id, voice_states_map, members_map):
-                        added_any = True
-                for row in op_item.get("items") or []:
-                    if _ingest_member_list_entry(row, stage_channel_id, voice_states_map, members_map):
-                        added_any = True
-
-    for row in data.get("items") or []:
-        if _ingest_member_list_entry(row, stage_channel_id, voice_states_map, members_map):
-            added_any = True
-
-    return added_any
-
-
 def _is_hand_raised(vs: Dict[str, Any]) -> bool:
     rts = vs.get("request_to_speak_timestamp")
     if rts is not None and str(rts).strip() != "":
@@ -554,7 +486,6 @@ async def parse_stage_channel(
 
     gateway_error: Optional[str] = None
     events_seen: List[str] = []
-    channel_ranges = [[0, 99], [100, 199], [200, 299], [300, 399]]
 
     try:
         async with websockets.connect(
@@ -633,10 +564,7 @@ async def parse_stage_channel(
                             "typing": False,
                             "activities": False,
                             "threads": False,
-                            "guild_subscriptions": True,
-                            "channels": {
-                                stage_channel_id: channel_ranges
-                            }
+                            "guild_subscriptions": True
                         }
                     }))
                 except Exception:
@@ -736,15 +664,6 @@ async def parse_stage_channel(
                                 last_voice_update_at = time.time()
                             await send_subscriptions(force=True)
                             await request_missing_members()
-
-                    elif event_type == "GUILD_MEMBER_LIST_UPDATE" and isinstance(data, dict):
-                        if str(data.get("guild_id") or "") == guild_id:
-                            ch_upd = str(data.get("channel_id") or "").strip()
-                            if not ch_upd or ch_upd == stage_channel_id:
-                                guild_found = True
-                                if _extract_member_list_update(data, stage_channel_id, voice_states_map, members_map):
-                                    last_voice_update_at = time.time()
-                                    await request_missing_members()
 
                     elif event_type == "VOICE_STATE_UPDATE" and isinstance(data, dict):
                         if str(data.get("guild_id") or "") == guild_id:
