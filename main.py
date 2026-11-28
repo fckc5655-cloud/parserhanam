@@ -298,15 +298,19 @@ def _issue_session(response: Response, username: str, role: str, ip: str) -> Non
 # DISCORD REST + GATEWAY ПАРСЕР ТРИБУНЫ
 # ==============================================================================
 
+def _clean_discord_token(token: str) -> str:
+    clean = "".join(str(token or "").split())
+    if clean.lower().startswith("bot"):
+        clean = clean[3:]
+    return clean.strip()
+
+
 def _discord_headers(token: str) -> Dict[str, str]:
-    clean = token.strip()
-    if clean.lower().startswith("bot "):
-        clean = clean[4:].strip()
+    clean = _clean_discord_token(token)
     return {
         "Authorization": clean,
         "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        "X-Super-Properties": "eyJvcyI6IldpbmRvd3MiLCJicm93c2VyIjoiQ2hyb21lIiwiZGV2aWNlIjoiIn0="
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     }
 
 
@@ -334,7 +338,7 @@ def _upsert_voice_state(
         return
     ch_id = str(vs.get("channel_id") or "").strip()
     uid = str(vs.get("user_id") or "").strip()
-    if not uid:
+    if not uid or not uid.isdigit():
         return
     if ch_id == stage_channel_id:
         prev = target_map.get(uid, {})
@@ -361,12 +365,11 @@ def _extract_members(guild_obj: Dict[str, Any], target_map: Dict[str, Dict[str, 
             continue
         u = m.get("user") if isinstance(m.get("user"), dict) else {}
         uid = str(u.get("id") or m.get("user_id") or "").strip()
-        if uid:
+        if uid and uid.isdigit():
             prev = target_map.get(uid, {})
             merged_user = {**(prev.get("user") if isinstance(prev.get("user"), dict) else {}), **u}
-            merged = {**prev, **m}
-            if merged_user:
-                merged["user"] = merged_user
+            merged_user["id"] = uid
+            merged = {**prev, **m, "user": merged_user}
             if "roles" not in m and "roles" in prev:
                 merged["roles"] = prev["roles"]
             target_map[uid] = merged
@@ -390,7 +393,7 @@ async def _fetch_member_rest(
             async with session.get(
                 f"{DISCORD_API_BASE}/guilds/{guild_id}/members/{uid}",
                 headers=headers,
-                timeout=12
+                timeout=10
             ) as m_resp:
                 if m_resp.status == 200:
                     return await m_resp.json()
@@ -401,12 +404,12 @@ async def _fetch_member_rest(
                         retry_after = float(body.get("retry_after", 1.0))
                     except Exception:
                         pass
-                    await asyncio.sleep(min(retry_after, 4.0))
+                    await asyncio.sleep(min(retry_after, 3.0))
                     continue
                 return None
         except Exception:
             if attempt == 0:
-                await asyncio.sleep(0.35)
+                await asyncio.sleep(0.25)
     return None
 
 
@@ -417,21 +420,21 @@ async def parse_stage_channel(
     whitelist: List[str],
     blacklist: List[str]
 ) -> Dict[str, Any]:
-    clean_token = token.strip()
-    if clean_token.lower().startswith("bot "):
-        clean_token = clean_token[4:].strip()
+    clean_token = _clean_discord_token(token)
+    if not clean_token:
+        raise ValueError("Токен слота пустой.")
 
-    stage_channel_id = str(stage_channel_id).strip()
-    target_role_id = str(target_role_id).strip()
-    whitelist_set = {str(x).strip() for x in whitelist if str(x).strip()}
-    blacklist_set = {str(x).strip() for x in blacklist if str(x).strip()}
+    stage_channel_id = "".join(str(stage_channel_id or "").split())
+    target_role_id = "".join(str(target_role_id or "").split())
+    whitelist_set = {"".join(str(x or "").split()) for x in whitelist if "".join(str(x or "").split())}
+    blacklist_set = {"".join(str(x or "").split()) for x in blacklist if "".join(str(x or "").split())}
     headers = _discord_headers(clean_token)
 
     voice_states_map: Dict[str, Dict[str, Any]] = {}
     members_map: Dict[str, Dict[str, Any]] = {}
 
     async with aiohttp.ClientSession() as session:
-        async with session.get(f"{DISCORD_API_BASE}/channels/{stage_channel_id}", headers=headers, timeout=15) as resp:
+        async with session.get(f"{DISCORD_API_BASE}/channels/{stage_channel_id}", headers=headers, timeout=12) as resp:
             if resp.status == 401:
                 raise ValueError("Токен слота недействителен или устарел (401).")
             if resp.status == 403:
@@ -446,17 +449,17 @@ async def parse_stage_channel(
             if ch_type not in (13, 2, 5, 0):
                 raise ValueError(f"Указанный канал не поддерживается для парсинга (type={ch_type}).")
 
-            guild_id = str(channel_info.get("guild_id") or "").strip()
+            guild_id = "".join(str(channel_info.get("guild_id") or "").split())
             if not guild_id:
                 raise ValueError("Не удалось определить ID сервера для указанного канала.")
-            channel_name = channel_info.get("name") or "Stage Channel"
+            channel_name = str(channel_info.get("name") or "Stage Channel").strip()
 
         guild_name = "Discord Server"
         try:
-            async with session.get(f"{DISCORD_API_BASE}/guilds/{guild_id}", headers=headers, timeout=12) as g_resp:
+            async with session.get(f"{DISCORD_API_BASE}/guilds/{guild_id}", headers=headers, timeout=10) as g_resp:
                 if g_resp.status == 200:
                     g_json = await g_resp.json()
-                    guild_name = g_json.get("name") or guild_name
+                    guild_name = str(g_json.get("name") or guild_name).strip()
         except Exception:
             pass
 
@@ -465,7 +468,9 @@ async def parse_stage_channel(
                 if s_resp.status == 200:
                     s_data = await s_resp.json()
                     if isinstance(s_data, dict) and s_data.get("topic"):
-                        channel_name = f"{channel_name} ({s_data.get('topic')})"
+                        topic_str = str(s_data.get("topic")).strip()
+                        if topic_str and f"({topic_str})" not in channel_name:
+                            channel_name = f"{channel_name} ({topic_str})"
         except Exception:
             pass
 
@@ -479,7 +484,7 @@ async def parse_stage_channel(
                             if isinstance(item, dict) and isinstance(item.get("member"), dict):
                                 m_obj = dict(item["member"])
                                 if "user" not in m_obj and item.get("user_id"):
-                                    m_obj["user"] = {"id": str(item["user_id"])}
+                                    m_obj["user"] = {"id": str(item["user_id"]).strip()}
                                 _extract_members({"members": [m_obj]}, members_map)
         except Exception:
             pass
@@ -491,10 +496,10 @@ async def parse_stage_channel(
         async with websockets.connect(
             DISCORD_GATEWAY_URL,
             max_size=None,
-            open_timeout=20,
+            open_timeout=15,
             ping_interval=None
         ) as ws:
-            hello_raw = await asyncio.wait_for(ws.recv(), timeout=15)
+            hello_raw = await asyncio.wait_for(ws.recv(), timeout=12)
             hello_data = json.loads(hello_raw)
             if hello_data.get("op") != 10:
                 raise ValueError("Некорректный HELLO от Discord Gateway.")
@@ -505,7 +510,7 @@ async def parse_stage_channel(
             last_seq: Optional[int] = None
 
             async def heartbeat_loop():
-                await asyncio.sleep(min(2.0, heartbeat_sec * 0.25))
+                await asyncio.sleep(min(1.5, heartbeat_sec * 0.25))
                 while not stop_hb.is_set():
                     try:
                         await ws.send(json.dumps({"op": 1, "d": last_seq}))
@@ -522,14 +527,10 @@ async def parse_stage_channel(
                 "op": 2,
                 "d": {
                     "token": clean_token,
-                    "capabilities": 16381,
                     "properties": {
                         "os": "Windows",
                         "browser": "Chrome",
-                        "device": "",
-                        "system_locale": "ru-RU",
-                        "browser_user_agent": headers["User-Agent"],
-                        "client_build_number": 340000
+                        "device": ""
                     },
                     "presence": {
                         "status": "online",
@@ -604,22 +605,22 @@ async def parse_stage_channel(
                         pass
 
             try:
-                while time.time() - start_ts < 28:
+                while time.time() - start_ts < 22:
                     now = time.time()
-                    if not sub_sent and (now - start_ts >= 1.0):
+                    if not sub_sent and (now - start_ts >= 0.8):
                         await send_subscriptions()
 
                     try:
                         raw_msg = await asyncio.wait_for(ws.recv(), timeout=1.0)
                     except asyncio.TimeoutError:
                         await request_missing_members()
-                        if sub_sent_at and (now - sub_sent_at >= 7.5):
-                            recent_activity = (last_voice_update_at > 0 and (now - last_voice_update_at) < 2.2)
+                        if sub_sent_at and (now - sub_sent_at >= 6.5):
+                            recent_activity = (last_voice_update_at > 0 and (now - last_voice_update_at) < 1.8)
                             all_members_ready = all(
                                 (uid in members_map and "roles" in members_map[uid])
                                 for uid in voice_states_map
                             )
-                            if not recent_activity and (not voice_states_map or all_members_ready or (now - sub_sent_at >= 14.0)):
+                            if not recent_activity and (not voice_states_map or all_members_ready or (now - sub_sent_at >= 11.5)):
                                 break
                         continue
 
@@ -644,9 +645,9 @@ async def parse_stage_channel(
 
                     if event_type == "READY" and isinstance(data, dict):
                         for g in data.get("guilds", []) or []:
-                            if isinstance(g, dict) and str(g.get("id") or "") == guild_id:
+                            if isinstance(g, dict) and str(g.get("id") or "").strip() == guild_id:
                                 guild_found = True
-                                guild_name = g.get("name") or (g.get("properties") or {}).get("name") or guild_name
+                                guild_name = str(g.get("name") or (g.get("properties") or {}).get("name") or guild_name).strip()
                                 _extract_voice_states(g, stage_channel_id, voice_states_map)
                                 _extract_members(g, members_map)
                                 if voice_states_map:
@@ -655,9 +656,9 @@ async def parse_stage_channel(
                         await request_missing_members()
 
                     elif event_type == "GUILD_CREATE" and isinstance(data, dict):
-                        if str(data.get("id") or "") == guild_id:
+                        if str(data.get("id") or "").strip() == guild_id:
                             guild_found = True
-                            guild_name = data.get("name") or (data.get("properties") or {}).get("name") or guild_name
+                            guild_name = str(data.get("name") or (data.get("properties") or {}).get("name") or guild_name).strip()
                             _extract_voice_states(data, stage_channel_id, voice_states_map)
                             _extract_members(data, members_map)
                             if voice_states_map:
@@ -666,7 +667,7 @@ async def parse_stage_channel(
                             await request_missing_members()
 
                     elif event_type == "VOICE_STATE_UPDATE" and isinstance(data, dict):
-                        if str(data.get("guild_id") or "") == guild_id:
+                        if str(data.get("guild_id") or "").strip() == guild_id:
                             guild_found = True
                             uid = str(data.get("user_id") or "").strip()
                             if uid:
@@ -680,25 +681,26 @@ async def parse_stage_channel(
                                 await request_missing_members()
 
                     elif event_type == "GUILD_MEMBERS_CHUNK" and isinstance(data, dict):
-                        if str(data.get("guild_id") or "") == guild_id:
+                        if str(data.get("guild_id") or "").strip() == guild_id:
                             _extract_members(data, members_map)
 
                     elif event_type == "GUILD_SYNC" and isinstance(data, dict):
-                        if str(data.get("id") or "") == guild_id:
+                        if str(data.get("id") or "").strip() == guild_id:
                             _extract_members(data, members_map)
 
                     elif event_type in ("STAGE_INSTANCE_CREATE", "STAGE_INSTANCE_UPDATE") and isinstance(data, dict):
-                        if str(data.get("channel_id") or "") == stage_channel_id and data.get("topic"):
-                            if f"({data.get('topic')})" not in channel_name:
-                                channel_name = f"{channel_name} ({data.get('topic')})"
+                        if str(data.get("channel_id") or "").strip() == stage_channel_id and data.get("topic"):
+                            topic_str = str(data.get("topic")).strip()
+                            if topic_str and f"({topic_str})" not in channel_name:
+                                channel_name = f"{channel_name} ({topic_str})"
 
-                    if sub_sent_at and (time.time() - sub_sent_at >= 7.5):
-                        recent_activity = (last_voice_update_at > 0 and (time.time() - last_voice_update_at) < 2.2)
+                    if sub_sent_at and (time.time() - sub_sent_at >= 6.5):
+                        recent_activity = (last_voice_update_at > 0 and (time.time() - last_voice_update_at) < 1.8)
                         all_members_ready = all(
                             (uid in members_map and "roles" in members_map[uid])
                             for uid in voice_states_map
                         )
-                        if not recent_activity and (not voice_states_map or all_members_ready or (time.time() - sub_sent_at >= 14.0)):
+                        if not recent_activity and (not voice_states_map or all_members_ready or (time.time() - sub_sent_at >= 11.5)):
                             break
             finally:
                 if sub_sent:
@@ -713,7 +715,7 @@ async def parse_stage_channel(
                                 "self_video": False
                             }
                         }))
-                        await asyncio.sleep(0.2)
+                        await asyncio.sleep(0.15)
                     except Exception:
                         pass
                 stop_hb.set()
@@ -752,7 +754,7 @@ async def parse_stage_channel(
                     if isinstance(fetched, dict):
                         _extract_members({"members": [fetched]}, members_map)
 
-            await asyncio.gather(*(_load_one(u) for u in missing_uids[:120]))
+            await asyncio.gather(*(_load_one(u) for u in missing_uids[:100]))
 
     with_role_lines: List[str] = []
     whitelist_lines: List[str] = []
@@ -995,7 +997,7 @@ async def api_admin_verify_all(_: Dict[str, Any] = Depends(require_admin)):
 
 @app.post("/api/accounts")
 async def api_add_account(payload: AccountCreateRequest, _: Dict[str, Any] = Depends(require_admin)):
-    clean_token = payload.token.strip()
+    clean_token = _clean_discord_token(payload.token)
     if not clean_token:
         raise HTTPException(status_code=400, detail="Токен не может быть пустым.")
 
@@ -1004,13 +1006,13 @@ async def api_add_account(payload: AccountCreateRequest, _: Dict[str, Any] = Dep
         raise HTTPException(status_code=400, detail=check_res["error"])
 
     data = init_storage()
-    if any(a["token"] == clean_token for a in data["accounts"]):
+    if any(_clean_discord_token(a["token"]) == clean_token for a in data["accounts"]):
         raise HTTPException(status_code=400, detail="Этот токен уже добавлен.")
 
     new_acc = {
         "id": secrets.token_hex(6),
         "token": clean_token,
-        "label": payload.label.strip() or check_res["username"],
+        "label": (payload.label or "").strip() or check_res["username"],
         "username": check_res["username"],
         "user_id": check_res["user_id"],
         "status": "valid"
@@ -1046,8 +1048,8 @@ async def api_delete_account(account_id: str, _: Dict[str, Any] = Depends(requir
 @app.post("/api/profiles")
 async def api_add_profile(payload: ProfileCreateRequest, sess: Dict[str, Any] = Depends(verify_session)):
     name = payload.name.strip()
-    channel_id = payload.channel_id.strip()
-    role_id = payload.role_id.strip()
+    channel_id = "".join(payload.channel_id.split())
+    role_id = "".join(payload.role_id.split())
     if not name or not channel_id.isdigit() or not role_id.isdigit():
         raise HTTPException(status_code=400, detail="Укажите название и числовые ID трибуны и роли.")
 
@@ -1076,7 +1078,7 @@ async def api_delete_profile(profile_id: str, sess: Dict[str, Any] = Depends(ver
 async def api_add_to_list(payload: ListModifyRequest, _: Dict[str, Any] = Depends(verify_session)):
     if payload.list_type not in ("whitelist", "blacklist"):
         raise HTTPException(status_code=400, detail="Неверный тип списка.")
-    uid = payload.user_id.strip()
+    uid = "".join(payload.user_id.split())
     if not uid.isdigit():
         raise HTTPException(status_code=400, detail="ID пользователя должен состоять только из цифр.")
 
