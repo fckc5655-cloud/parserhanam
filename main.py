@@ -41,6 +41,7 @@ import asyncio
 import hashlib
 import json
 import secrets
+import sqlite3
 import time
 from collections import defaultdict, deque
 from typing import Any, Deque, Dict, List, Optional
@@ -57,7 +58,7 @@ from pydantic import BaseModel
 
 ADMIN_USERNAME = "eurobass"
 ADMIN_PASSWORD = "sosal"
-DATA_FILE = STORAGE_DIR / "data.json"
+DB_FILE = STORAGE_DIR / "parser.db"
 SESSION_COOKIE_NAME = "parser_session"
 SESSION_TTL_SECONDS = 86400 * 7
 
@@ -142,7 +143,7 @@ def verify_password(password: str, stored_hash: str) -> bool:
 
 
 # ==============================================================================
-# ХРАНИЛИЩЕ (data.json) И ПРОФИЛИ ПОЛЬЗОВАТЕЛЕЙ
+# ХРАНИЛИЩЕ (SQLITE) И ПРОФИЛИ ПОЛЬЗОВАТЕЛЕЙ
 # ==============================================================================
 
 def _default_data() -> Dict[str, Any]:
@@ -156,47 +157,77 @@ def _default_data() -> Dict[str, Any]:
     }
 
 
-def save_storage(data: Dict[str, Any]) -> None:
+def _db_connect() -> sqlite3.Connection:
     STORAGE_DIR.mkdir(parents=True, exist_ok=True)
-    temp_file = STORAGE_DIR / f"data_{secrets.token_hex(6)}.json.tmp"
-    with open(temp_file, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(temp_file, DATA_FILE)
+    conn = sqlite3.connect(str(DB_FILE), timeout=15)
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS app_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            payload TEXT NOT NULL
+        )
+        """
+    )
+    conn.commit()
+    return conn
+
+
+def _normalize_data(raw: Any) -> Dict[str, Any]:
+    default_data = _default_data()
+    if not isinstance(raw, dict):
+        return default_data
+    data = dict(raw)
+    for key, val in default_data.items():
+        if key not in data:
+            data[key] = val
+
+    if isinstance(data.get("profiles"), list) and data["profiles"]:
+        up = data.setdefault("user_profiles", {})
+        admin_list = up.setdefault(ADMIN_USERNAME, [])
+        existing_ids = {p.get("id") for p in admin_list if isinstance(p, dict)}
+        for p in data["profiles"]:
+            if isinstance(p, dict) and p.get("id") not in existing_ids:
+                admin_list.append(p)
+        data["profiles"] = []
+
+    return data
+
+
+def save_storage(data: Dict[str, Any]) -> None:
+    normalized = _normalize_data(data)
+    raw_json = json.dumps(normalized, ensure_ascii=False)
+    conn = _db_connect()
+    try:
+        conn.execute(
+            """
+            INSERT INTO app_state (id, payload) VALUES (1, ?)
+            ON CONFLICT(id) DO UPDATE SET payload = excluded.payload
+            """,
+            (raw_json,)
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def init_storage() -> Dict[str, Any]:
     default_data = _default_data()
-    if not DATA_FILE.exists():
-        try:
-            save_storage(default_data)
-        except Exception:
-            pass
-        return default_data
+    conn = _db_connect()
     try:
-        with open(DATA_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if not isinstance(data, dict):
+        cur = conn.execute("SELECT payload FROM app_state WHERE id = 1")
+        row = cur.fetchone()
+        if not row or not row[0]:
+            save_storage(default_data)
             return default_data
-        for key, val in default_data.items():
-            if key not in data:
-                data[key] = val
-
-        if isinstance(data.get("profiles"), list) and data["profiles"]:
-            up = data.setdefault("user_profiles", {})
-            admin_list = up.setdefault(ADMIN_USERNAME, [])
-            existing_ids = {p.get("id") for p in admin_list if isinstance(p, dict)}
-            for p in data["profiles"]:
-                if isinstance(p, dict) and p.get("id") not in existing_ids:
-                    admin_list.append(p)
-            data["profiles"] = []
-            try:
-                save_storage(data)
-            except Exception:
-                pass
-
-        return data
+        parsed = json.loads(row[0])
+        normalized = _normalize_data(parsed)
+        if isinstance(parsed, dict) and isinstance(parsed.get("profiles"), list) and parsed["profiles"]:
+            save_storage(normalized)
+        return normalized
     except Exception:
         return default_data
+    finally:
+        conn.close()
 
 
 def get_user_profiles(data: Dict[str, Any], username: str) -> List[Dict[str, Any]]:
