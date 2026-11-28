@@ -462,6 +462,7 @@ async def parse_stage_channel(
     members_map: Dict[str, Dict[str, Any]] = {}
     self_user_id: Optional[str] = None
     gateway_error: Optional[str] = None
+    events_seen: List[str] = []
 
     try:
         async with websockets.connect(
@@ -579,22 +580,22 @@ async def parse_stage_channel(
                         pass
 
             try:
-                while time.time() - start_ts < 28:
+                while time.time() - start_ts < 25:
                     now = time.time()
+                    if not sub_sent and (now - start_ts >= 1.5):
+                        await send_subscriptions()
+
                     try:
                         raw_msg = await asyncio.wait_for(ws.recv(), timeout=1.0)
                     except asyncio.TimeoutError:
-                        if guild_found and not sub_sent:
-                            await send_subscriptions()
                         await request_missing_members()
-
-                        if sub_sent_at and (now - sub_sent_at >= 5.5):
-                            recent_activity = (last_voice_update_at > 0 and (now - last_voice_update_at) < 1.8)
+                        if sub_sent_at and (now - sub_sent_at >= 7.0):
+                            recent_activity = (last_voice_update_at > 0 and (now - last_voice_update_at) < 2.0)
                             all_members_ready = all(
                                 (uid in members_map and "roles" in members_map[uid])
                                 for uid in voice_states_map
                             )
-                            if not recent_activity and (not voice_states_map or all_members_ready or (now - sub_sent_at >= 10.0)):
+                            if not recent_activity and (not voice_states_map or all_members_ready or (now - sub_sent_at >= 12.0)):
                                 break
                         continue
 
@@ -604,6 +605,9 @@ async def parse_stage_channel(
                     op = payload.get("op")
                     event_type = payload.get("t")
                     data = payload.get("d")
+
+                    if event_type and len(events_seen) < 12 and event_type not in events_seen:
+                        events_seen.append(str(event_type))
 
                     if op == 11:
                         continue
@@ -626,8 +630,7 @@ async def parse_stage_channel(
                                 _extract_members(g, members_map)
                                 if voice_states_map:
                                     last_voice_update_at = time.time()
-                        if guild_found and not sub_sent:
-                            await send_subscriptions()
+                        await send_subscriptions()
                         await request_missing_members()
 
                     elif event_type == "GUILD_CREATE" and isinstance(data, dict):
@@ -638,8 +641,7 @@ async def parse_stage_channel(
                             _extract_members(data, members_map)
                             if voice_states_map:
                                 last_voice_update_at = time.time()
-                            if not sub_sent:
-                                await send_subscriptions()
+                            await send_subscriptions()
                             await request_missing_members()
 
                     elif event_type == "VOICE_STATE_UPDATE" and isinstance(data, dict):
@@ -677,13 +679,13 @@ async def parse_stage_channel(
                             if f"({data.get('topic')})" not in channel_name:
                                 channel_name = f"{channel_name} ({data.get('topic')})"
 
-                    if sub_sent_at and (time.time() - sub_sent_at >= 5.5):
-                        recent_activity = (last_voice_update_at > 0 and (time.time() - last_voice_update_at) < 1.8)
+                    if sub_sent_at and (time.time() - sub_sent_at >= 7.0):
+                        recent_activity = (last_voice_update_at > 0 and (time.time() - last_voice_update_at) < 2.0)
                         all_members_ready = all(
                             (uid in members_map and "roles" in members_map[uid])
                             for uid in voice_states_map
                         )
-                        if not recent_activity and (not voice_states_map or all_members_ready or (time.time() - sub_sent_at >= 10.0)):
+                        if not recent_activity and (not voice_states_map or all_members_ready or (time.time() - sub_sent_at >= 12.0)):
                             break
             finally:
                 if sub_sent:
@@ -708,10 +710,8 @@ async def parse_stage_channel(
                 except asyncio.CancelledError:
                     pass
 
-            if not guild_found and not voice_states_map:
-                if gateway_error:
-                    raise ValueError(gateway_error)
-                raise ValueError("Аккаунт слота не состоит на сервере этой трибуны или не получил данные сервера.")
+            if not guild_found and not voice_states_map and gateway_error:
+                raise ValueError(gateway_error)
 
     except websockets.exceptions.WebSocketException as e:
         raise ValueError(f"Ошибка WebSocket-подключения к Discord Gateway: {e}")
@@ -777,9 +777,15 @@ async def parse_stage_channel(
         *(raised_hand_lines if raised_hand_lines else ["— Нет участников"]),
     ]
 
+    if not voice_states_map:
+        diag = ", ".join(events_seen) if events_seen else "нет событий"
+        channel_display = f"{channel_name} [GW: {diag}]"
+    else:
+        channel_display = channel_name
+
     return {
         "guild_name": guild_name,
-        "channel_name": channel_name,
+        "channel_name": channel_display,
         "total_in_stage": len(voice_states_map),
         "count_role": len(with_role_lines),
         "count_whitelist": len(whitelist_lines),
