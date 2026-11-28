@@ -325,26 +325,34 @@ async def check_discord_token(token: str) -> Dict[str, Any]:
             return {"valid": False, "error": f"HTTP {resp.status}: Недействительный токен"}
 
 
+def _upsert_voice_state(
+    vs: Dict[str, Any],
+    stage_channel_id: str,
+    target_map: Dict[str, Dict[str, Any]]
+) -> None:
+    if not isinstance(vs, dict):
+        return
+    ch_id = str(vs.get("channel_id") or "").strip()
+    uid = str(vs.get("user_id") or "").strip()
+    if not uid:
+        return
+    if ch_id == stage_channel_id:
+        prev = target_map.get(uid, {})
+        merged = {**prev, **{k: v for k, v in vs.items() if v is not None}}
+        if "request_to_speak_timestamp" not in vs and prev.get("request_to_speak_timestamp"):
+            merged["request_to_speak_timestamp"] = prev["request_to_speak_timestamp"]
+        target_map[uid] = merged
+    elif uid in target_map:
+        del target_map[uid]
+
+
 def _extract_voice_states(
     guild_obj: Dict[str, Any],
     stage_channel_id: str,
     target_map: Dict[str, Dict[str, Any]]
 ) -> None:
     for vs in guild_obj.get("voice_states", []) or []:
-        if not isinstance(vs, dict):
-            continue
-        ch_id = str(vs.get("channel_id") or "").strip()
-        uid = str(vs.get("user_id") or "").strip()
-        if not uid:
-            continue
-        if ch_id == stage_channel_id:
-            prev = target_map.get(uid, {})
-            merged = {**prev, **{k: v for k, v in vs.items() if v is not None}}
-            if "request_to_speak_timestamp" not in vs and prev.get("request_to_speak_timestamp"):
-                merged["request_to_speak_timestamp"] = prev["request_to_speak_timestamp"]
-            target_map[uid] = merged
-        elif uid in target_map and ch_id != stage_channel_id:
-            del target_map[uid]
+        _upsert_voice_state(vs, stage_channel_id, target_map)
 
 
 def _extract_members(guild_obj: Dict[str, Any], target_map: Dict[str, Dict[str, Any]]) -> None:
@@ -419,6 +427,9 @@ async def parse_stage_channel(
     blacklist_set = {str(x).strip() for x in blacklist if str(x).strip()}
     headers = _discord_headers(clean_token)
 
+    voice_states_map: Dict[str, Dict[str, Any]] = {}
+    members_map: Dict[str, Dict[str, Any]] = {}
+
     async with aiohttp.ClientSession() as session:
         async with session.get(f"{DISCORD_API_BASE}/channels/{stage_channel_id}", headers=headers, timeout=15) as resp:
             if resp.status == 401:
@@ -458,8 +469,21 @@ async def parse_stage_channel(
         except Exception:
             pass
 
-    voice_states_map: Dict[str, Dict[str, Any]] = {}
-    members_map: Dict[str, Dict[str, Any]] = {}
+        try:
+            async with session.get(f"{DISCORD_API_BASE}/channels/{stage_channel_id}/voice-states", headers=headers, timeout=8) as vs_resp:
+                if vs_resp.status == 200:
+                    vs_list = await vs_resp.json()
+                    if isinstance(vs_list, list):
+                        for item in vs_list:
+                            _upsert_voice_state(item, stage_channel_id, voice_states_map)
+                            if isinstance(item, dict) and isinstance(item.get("member"), dict):
+                                m_obj = dict(item["member"])
+                                if "user" not in m_obj and item.get("user_id"):
+                                    m_obj["user"] = {"id": str(item["user_id"])}
+                                _extract_members({"members": [m_obj]}, members_map)
+        except Exception:
+            pass
+
     self_user_id: Optional[str] = None
     gateway_error: Optional[str] = None
     events_seen: List[str] = []
@@ -526,12 +550,13 @@ async def parse_stage_channel(
             last_voice_update_at: float = 0.0
             start_ts = time.time()
 
-            async def send_subscriptions():
+            async def send_subscriptions(force: bool = False):
                 nonlocal sub_sent, sub_sent_at
-                if sub_sent:
+                if sub_sent and not force:
                     return
                 sub_sent = True
-                sub_sent_at = time.time()
+                if sub_sent_at is None:
+                    sub_sent_at = time.time()
                 try:
                     await ws.send(json.dumps({
                         "op": 14,
@@ -582,14 +607,14 @@ async def parse_stage_channel(
             try:
                 while time.time() - start_ts < 25:
                     now = time.time()
-                    if not sub_sent and (now - start_ts >= 1.5):
+                    if not sub_sent and (now - start_ts >= 1.0):
                         await send_subscriptions()
 
                     try:
                         raw_msg = await asyncio.wait_for(ws.recv(), timeout=1.0)
                     except asyncio.TimeoutError:
                         await request_missing_members()
-                        if sub_sent_at and (now - sub_sent_at >= 7.0):
+                        if sub_sent_at and (now - sub_sent_at >= 6.5):
                             recent_activity = (last_voice_update_at > 0 and (now - last_voice_update_at) < 2.0)
                             all_members_ready = all(
                                 (uid in members_map and "roles" in members_map[uid])
@@ -630,7 +655,7 @@ async def parse_stage_channel(
                                 _extract_members(g, members_map)
                                 if voice_states_map:
                                     last_voice_update_at = time.time()
-                        await send_subscriptions()
+                        await send_subscriptions(force=True)
                         await request_missing_members()
 
                     elif event_type == "GUILD_CREATE" and isinstance(data, dict):
@@ -641,30 +666,22 @@ async def parse_stage_channel(
                             _extract_members(data, members_map)
                             if voice_states_map:
                                 last_voice_update_at = time.time()
-                            await send_subscriptions()
+                            await send_subscriptions(force=True)
                             await request_missing_members()
 
                     elif event_type == "VOICE_STATE_UPDATE" and isinstance(data, dict):
                         if str(data.get("guild_id") or "") == guild_id:
                             guild_found = True
-                            ch_id = str(data.get("channel_id") or "").strip()
                             uid = str(data.get("user_id") or "").strip()
                             if uid:
                                 last_voice_update_at = time.time()
-                                if ch_id == stage_channel_id:
-                                    prev = voice_states_map.get(uid, {})
-                                    merged = {**prev, **{k: v for k, v in data.items() if v is not None}}
-                                    if "request_to_speak_timestamp" not in data and prev.get("request_to_speak_timestamp"):
-                                        merged["request_to_speak_timestamp"] = prev["request_to_speak_timestamp"]
-                                    voice_states_map[uid] = merged
-                                    if isinstance(data.get("member"), dict):
-                                        m_obj = dict(data["member"])
-                                        if "user" not in m_obj:
-                                            m_obj["user"] = {"id": uid}
-                                        _extract_members({"members": [m_obj]}, members_map)
-                                    await request_missing_members()
-                                elif uid in voice_states_map:
-                                    del voice_states_map[uid]
+                                _upsert_voice_state(data, stage_channel_id, voice_states_map)
+                                if isinstance(data.get("member"), dict):
+                                    m_obj = dict(data["member"])
+                                    if "user" not in m_obj:
+                                        m_obj["user"] = {"id": uid}
+                                    _extract_members({"members": [m_obj]}, members_map)
+                                await request_missing_members()
 
                     elif event_type == "GUILD_MEMBERS_CHUNK" and isinstance(data, dict):
                         if str(data.get("guild_id") or "") == guild_id:
@@ -679,7 +696,7 @@ async def parse_stage_channel(
                             if f"({data.get('topic')})" not in channel_name:
                                 channel_name = f"{channel_name} ({data.get('topic')})"
 
-                    if sub_sent_at and (time.time() - sub_sent_at >= 7.0):
+                    if sub_sent_at and (time.time() - sub_sent_at >= 6.5):
                         recent_activity = (last_voice_update_at > 0 and (time.time() - last_voice_update_at) < 2.0)
                         all_members_ready = all(
                             (uid in members_map and "roles" in members_map[uid])
@@ -716,9 +733,6 @@ async def parse_stage_channel(
     except websockets.exceptions.WebSocketException as e:
         raise ValueError(f"Ошибка WebSocket-подключения к Discord Gateway: {e}")
 
-    if self_user_id and self_user_id in voice_states_map:
-        del voice_states_map[self_user_id]
-
     async with aiohttp.ClientSession() as session:
         for uid in list(voice_states_map.keys()):
             if uid in blacklist_set:
@@ -744,7 +758,7 @@ async def parse_stage_channel(
         user = member.get("user") if isinstance(member.get("user"), dict) else {}
         roles = [str(r).strip() for r in (member.get("roles") or [])]
 
-        has_role = target_role_id in roles
+        has_role = bool(target_role_id) and (target_role_id in roles)
         in_wl = uid in whitelist_set
 
         if not has_role and not in_wl:
