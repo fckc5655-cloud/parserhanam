@@ -18,10 +18,24 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
-try:
-    os.chdir(BASE_DIR)
-except OSError:
-    pass
+
+
+def _resolve_storage_dir() -> Path:
+    if os.environ.get("VERCEL") or os.environ.get("RENDER"):
+        tmp_dir = Path("/tmp")
+        if tmp_dir.exists():
+            return tmp_dir
+    try:
+        test_file = BASE_DIR / ".write_test"
+        with open(test_file, "w", encoding="utf-8") as f:
+            f.write("ok")
+        test_file.unlink()
+        return BASE_DIR
+    except OSError:
+        return Path("/tmp")
+
+
+STORAGE_DIR = _resolve_storage_dir()
 
 import asyncio
 import hashlib
@@ -43,7 +57,7 @@ from pydantic import BaseModel
 
 ADMIN_USERNAME = "eurobass"
 ADMIN_PASSWORD = "sosal"
-DATA_FILE = BASE_DIR / "data.json"
+DATA_FILE = STORAGE_DIR / "data.json"
 SESSION_COOKIE_NAME = "parser_session"
 SESSION_TTL_SECONDS = 86400 * 7
 
@@ -128,11 +142,11 @@ def verify_password(password: str, stored_hash: str) -> bool:
 
 
 # ==============================================================================
-# ЛОКАЛЬНОЕ ХРАНИЛИЩЕ (data.json) И ПРОФИЛИ ПОЛЬЗОВАТЕЛЕЙ
+# ХРАНИЛИЩЕ (data.json) И ПРОФИЛИ ПОЛЬЗОВАТЕЛЕЙ
 # ==============================================================================
 
-def init_storage() -> Dict[str, Any]:
-    default_data: Dict[str, Any] = {
+def _default_data() -> Dict[str, Any]:
+    return {
         "users": [],
         "accounts": [],
         "user_profiles": {},
@@ -140,17 +154,33 @@ def init_storage() -> Dict[str, Any]:
         "blacklist": [],
         "parses_total": 0
     }
+
+
+def save_storage(data: Dict[str, Any]) -> None:
+    STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+    temp_file = STORAGE_DIR / f"data_{secrets.token_hex(6)}.json.tmp"
+    with open(temp_file, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(temp_file, DATA_FILE)
+
+
+def init_storage() -> Dict[str, Any]:
+    default_data = _default_data()
     if not DATA_FILE.exists():
-        save_storage(default_data)
+        try:
+            save_storage(default_data)
+        except Exception:
+            pass
         return default_data
     try:
         with open(DATA_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
+        if not isinstance(data, dict):
+            return default_data
         for key, val in default_data.items():
             if key not in data:
                 data[key] = val
 
-        # Миграция старого общего списка profiles в user_profiles администратора
         if isinstance(data.get("profiles"), list) and data["profiles"]:
             up = data.setdefault("user_profiles", {})
             admin_list = up.setdefault(ADMIN_USERNAME, [])
@@ -159,19 +189,14 @@ def init_storage() -> Dict[str, Any]:
                 if isinstance(p, dict) and p.get("id") not in existing_ids:
                     admin_list.append(p)
             data["profiles"] = []
-            save_storage(data)
+            try:
+                save_storage(data)
+            except Exception:
+                pass
 
         return data
     except Exception:
-        save_storage(default_data)
         return default_data
-
-
-def save_storage(data: Dict[str, Any]) -> None:
-    temp_file = BASE_DIR / "data.json.tmp"
-    with open(temp_file, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(temp_file, DATA_FILE)
 
 
 def get_user_profiles(data: Dict[str, Any], username: str) -> List[Dict[str, Any]]:
@@ -1723,8 +1748,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 document.getElementById('authView').style.display = 'flex';
                 throw new Error('Требуется вход');
             }
-            const data = await r.json();
-            if (!r.ok) throw new Error(data.detail || 'Ошибка запроса');
+            const rawText = await r.text();
+            let data = {};
+            try {
+                data = rawText ? JSON.parse(rawText) : {};
+            } catch (_) {
+                throw new Error(`Ошибка сервера (${r.status}): ${rawText.slice(0, 120) || 'некорректный ответ'}`);
+            }
+            if (!r.ok) throw new Error(data.detail || `Ошибка запроса (${r.status})`);
             return data;
         }
 
