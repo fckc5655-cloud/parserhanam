@@ -136,6 +136,10 @@ app = FastAPI(title="Parser", docs_url=None, redoc_url=None, openapi_url=None)
 async def security_middleware(request: Request, call_next):
     response = await call_next(request)
     for key, value in SECURITY_HEADERS.items():
+        # CSP не отдаём для HTML: страница несёт свою политику в <meta>, иначе браузер
+        # применяет две политики и блокирует часть скриптов/шрифтов
+        if key == "Content-Security-Policy" and response.headers.get("content-type", "").startswith("text/html"):
+            continue
         response.headers.setdefault(key, value)
     if request.url.path.startswith("/api/"):
         response.headers.setdefault("Cache-Control", "no-store")
@@ -154,6 +158,11 @@ def get_client_ip(request: Request) -> str:
     if real_ip:
         return real_ip.strip()
     return request.client.host if request.client else "unknown"
+
+
+def is_https(request: Request) -> bool:
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "").split(",")[0].strip()
+    return proto.lower() == "https"
 
 
 def mask_ip(ip: str) -> str:
@@ -430,8 +439,8 @@ def save_storage(data: Dict[str, Any]) -> None:
     normalized = _normalize_data(data)
     _redis_set_json(REDIS_STATE_KEY, normalized)
     try:
-        STORAGE_DIR.mkdir(parents=True, exist_ok=True)
-        temp_file = STORAGE_DIR / f"data_{secrets.token_hex(6)}.json.tmp"
+        DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
+        temp_file = DATA_FILE.parent / f"data_{secrets.token_hex(6)}.json.tmp"
         with open(temp_file, "w", encoding="utf-8") as f:
             json.dump(normalized, f, ensure_ascii=False, indent=2)
         os.replace(temp_file, DATA_FILE)
@@ -555,10 +564,15 @@ def verify_session(
     session_token: Optional[str] = Cookie(default=None, alias=SESSION_COOKIE_NAME)
 ) -> Dict[str, Any]:
     enforce_api_rate_limit(request)
-    if not session_token or session_token not in ACTIVE_SESSIONS:
+    if not session_token:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Требуется вход или регистрация"
+            detail="Сессия не найдена (cookie не сохранился) — войдите снова"
+        )
+    if session_token not in ACTIVE_SESSIONS:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Сессия не найдена — сервер перезапускался или cookie не тот, войдите снова"
         )
     sess = ACTIVE_SESSIONS[session_token]
     if sess["exp"] < time.time():
@@ -584,7 +598,7 @@ def require_admin(sess: Dict[str, Any] = Depends(verify_session)) -> Dict[str, A
     return sess
 
 
-def _issue_session(response: Response, username: str, role: str, ip: str, ua: str = "") -> str:
+def _issue_session(response: Response, username: str, role: str, ip: str, ua: str = "", secure_cookie: bool = False) -> str:
     token = secrets.token_urlsafe(32)
     now = time.time()
     ACTIVE_SESSIONS[token] = {
@@ -601,7 +615,7 @@ def _issue_session(response: Response, username: str, role: str, ip: str, ua: st
         value=token,
         httponly=True,
         samesite="lax",
-        secure=False,
+        secure=bool(secure_cookie),
         max_age=SESSION_TTL_SECONDS,
         path="/",
     )
@@ -1187,8 +1201,10 @@ async def api_register(payload: RegisterRequest, request: Request, response: Res
     save_storage(data)
 
     REGISTRATIONS[ip].append(time.time())
-    _issue_session(response, username=username, role="user", ip=ip,
-                   ua=request.headers.get("user-agent", ""))
+    token = _issue_session(response, username=username, role="user", ip=ip,
+                           ua=request.headers.get("user-agent", ""), secure_cookie=is_https(request))
+    new_user["session_token"] = token
+    save_storage(data)
     return {
         "status": "ok",
         "username": username,
@@ -1207,7 +1223,11 @@ async def api_login(payload: LoginRequest, request: Request, response: Response)
     ua = request.headers.get("user-agent", "")
 
     if username == ADMIN_USERNAME and hmac.compare_digest(password, ADMIN_PASSWORD):
-        _issue_session(response, username=ADMIN_USERNAME, role="admin", ip=ip, ua=ua)
+        token = _issue_session(response, username=ADMIN_USERNAME, role="admin", ip=ip, ua=ua,
+                               secure_cookie=is_https(request))
+        data_admin = init_storage()
+        data_admin["admin_session"] = token
+        save_storage(data_admin)
         return {"status": "ok", "username": ADMIN_USERNAME, "role": "admin", "account_id": "ADMIN"}
 
     data = init_storage()
@@ -1220,7 +1240,10 @@ async def api_login(payload: LoginRequest, request: Request, response: Response)
         user["last_ip"] = ip
         user["last_ua"] = ua[:180]
         save_storage(data)
-        _issue_session(response, username=user["username"], role=user.get("role", "user"), ip=ip, ua=ua)
+        token = _issue_session(response, username=user["username"], role=user.get("role", "user"),
+                               ip=ip, ua=ua, secure_cookie=is_https(request))
+        user["session_token"] = token
+        save_storage(data)
         return {
             "status": "ok",
             "username": user["username"],
@@ -1232,10 +1255,69 @@ async def api_login(payload: LoginRequest, request: Request, response: Response)
     raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Неверный логин или пароль.")
 
 
+@app.post("/api/session")
+async def api_restore_session(
+    request: Request,
+    response: Response,
+    session_token: Optional[str] = Cookie(default=None, alias=SESSION_COOKIE_NAME)
+):
+    """Проверка/восстановление сессии по cookie (без пароля).
+
+    Нужна, когда процесс сервера перезапустился: cookie у браузера есть,
+    но в памяти сервера токена уже нет. Учётные данные не нужны —
+    только существующий валидный cookie.
+    """
+    enforce_api_rate_limit(request)
+    ip = get_client_ip(request)
+    ua = request.headers.get("user-agent", "")
+
+    if session_token and session_token in ACTIVE_SESSIONS:
+        sess = ACTIVE_SESSIONS[session_token]
+        if sess["exp"] >= time.time():
+            sess["last_seen"] = time.time()
+            sess["exp"] = time.time() + SESSION_TTL_SECONDS
+            return {"status": "ok", "username": sess["username"], "role": sess.get("role", "user")}
+        del ACTIVE_SESSIONS[session_token]
+
+    if not session_token:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Нет cookie сессии")
+
+    data = init_storage()
+    user = find_user(data, ADMIN_USERNAME)  # админ в файле не хранится
+    for u in data.get("users", []):
+        if u.get("session_token") and hmac.compare_digest(str(u["session_token"]), session_token):
+            user = u
+            break
+    else:
+        if session_token == (data.get("admin_session") or ""):
+            _issue_session(response, username=ADMIN_USERNAME, role="admin", ip=ip, ua=ua,
+                           secure_cookie=is_https(request))
+            return {"status": "ok", "username": ADMIN_USERNAME, "role": "admin"}
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Сессия недействительна")
+
+    if not user:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Пользователь не найден")
+    _issue_session(response, username=user["username"], role=user.get("role", "user"), ip=ip, ua=ua,
+                   secure_cookie=is_https(request))
+    return {"status": "ok", "username": user["username"], "role": user.get("role", "user")}
+
+
 @app.post("/api/logout")
 async def api_logout(response: Response, session_token: Optional[str] = Cookie(default=None, alias=SESSION_COOKIE_NAME)):
     if session_token and session_token in ACTIVE_SESSIONS:
         del ACTIVE_SESSIONS[session_token]
+    if session_token:
+        data = init_storage()
+        changed = False
+        if data.get("admin_session") == session_token:
+            data["admin_session"] = ""
+            changed = True
+        for u in data.get("users", []):
+            if u.get("session_token") == session_token:
+                u["session_token"] = ""
+                changed = True
+        if changed:
+            save_storage(data)
     response.delete_cookie(SESSION_COOKIE_NAME, path="/")
     return {"status": "ok"}
 
@@ -1660,6 +1742,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark light">
 <meta name="robots" content="noindex, nofollow">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; script-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self'; base-uri 'self'; form-action 'self'">
 <title>Parser — панель управления</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -2102,14 +2185,34 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     /* ---------- api ---------- */
+    let recovering = null;
+
     async function api(url, opts = {}) {
         const r = await fetch(url, {
+            credentials: 'same-origin',
             headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
             ...opts
         });
         if (r.status === 401) {
+            // Сессия на сервере могла пропасть (перезапуск, другой процесс) —
+            // не выкидываем сразу, а один раз пробуем восстановить по /api/session.
+            let restored = false;
+            if (!url.startsWith('/api/session')) {
+                if (!recovering) {
+                    recovering = fetch('/api/session', { method: 'POST', credentials: 'same-origin' })
+                        .then(x => x.ok)
+                        .catch(() => false)
+                        .finally(() => { recovering = null; });
+                }
+                restored = await recovering;
+            }
+            if (restored) {
+                return api(url, opts);
+            }
             showAuth();
-            throw new Error('Требуется вход');
+            let detail = '';
+            try { detail = (await r.json()).detail || ''; } catch (_) {}
+            throw new Error(detail || 'Требуется вход');
         }
         const raw = await r.text();
         let data = {};
