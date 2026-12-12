@@ -1835,7 +1835,7 @@ async def api_run_parse(payload: ParseRequest, sess: Dict[str, Any] = Depends(ve
             user["parses_count"] = int(user.get("parses_count", 0)) + 1
             user["last_parse_at"] = now_ts
 
-        member_ids = [str(m.get("id")) for m in result.get("members", []) if m.get("id")]
+        member_ids = _member_ids(result.get("members"))
         snap = {
             "ts": now_ts,
             "total": int(result.get("total_in_stage", 0)),
@@ -1873,6 +1873,32 @@ async def api_run_parse(payload: ParseRequest, sess: Dict[str, Any] = Depends(ve
         raise HTTPException(status_code=500, detail=f"Ошибка парсинга: {str(e)}")
 
 
+
+
+
+def _member_ids(raw: Any) -> List[str]:
+    """ID участников из ответа парсера: строки, числа или объекты — приводим к списку строк."""
+    if not raw:
+        return []
+    if isinstance(raw, dict):
+        raw = list(raw.keys())
+    if isinstance(raw, (str, bytes)):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple, set)):
+        return []
+    out: List[str] = []
+    for item in raw:
+        if isinstance(item, dict):
+            user = item.get("user")
+            value = item.get("id") or item.get("user_id")
+            if not value and isinstance(user, dict):
+                value = user.get("id")
+        else:
+            value = item
+        value = str(value or "").strip()
+        if value:
+            out.append(value)
+    return out
 
 
 # ==============================================================================
