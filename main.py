@@ -1843,6 +1843,7 @@ async def api_run_parse(payload: ParseRequest, sess: Dict[str, Any] = Depends(ve
             "whitelist": int(result.get("count_whitelist", 0)),
             "hands": int(result.get("count_hand_raised", 0) or result.get("count_hands", 0) or 0),
             "members": member_ids,
+            "name": profile.get("name", ""),
         }
         prev = _push_stage_snapshot(data, profile["id"], snap)
         metrics = _stage_metrics(profile["id"], prev, snap)
@@ -1906,32 +1907,148 @@ def _member_ids(raw: Any) -> List[str]:
 # ==============================================================================
 
 HISTORY_LIMIT = 500          # сколько запусков хранить всего
+SESSION_GAP_SECONDS = 900    # пустая трибуна дольше 15 минут закрывает сессию
 STAGE_SNAPSHOT_LIMIT = 400   # сколько замеров хранить по одной трибуне
 
 
 def _stage_metrics(profile_id: str, prev: Optional[Dict[str, Any]], cur: Dict[str, Any]) -> Dict[str, Any]:
-    """Сравнивает прошлый и текущий замер трибуны и считает динамику."""
-    now = cur["ts"]
-    joined = left = 0
-    joined_ids: List[str] = []
-    left_ids: List[str] = []
-    if prev:
-        prev_ids = set(prev.get("members", []))
-        cur_ids = set(cur.get("members", []))
-        joined_ids = sorted(cur_ids - prev_ids)
-        left_ids = sorted(prev_ids - cur_ids)
-        joined, left = len(joined_ids), len(left_ids)
-    minutes = ((now - prev["ts"]) / 60) if prev else 0
-    per_min = round(joined / minutes, 2) if minutes > 0.05 else None
+    """Сравнивает прошлый и текущий замер трибуны и считает честную динамику."""
+    now = int(cur["ts"])
+    cur_ids = set(cur.get("members", []) or [])
+    prev_ids = set(prev.get("members", []) or []) if prev else set()
+
+    joined_ids = sorted(cur_ids - prev_ids) if prev else []
+    left_ids = sorted(prev_ids - cur_ids) if prev else []
+
+    # интервал в минутах; при частых замерах не даём ему схлопнуться в ноль
+    minutes = ((now - int(prev["ts"])) / 60.0) if prev else 0.0
+    per_min = None
+    if minutes > 0.02:
+        per_min = round(len(joined_ids) / minutes, 2)
+
     return {
-        "joined": joined,
-        "left": left,
-        "joined_ids": joined_ids[:40],
-        "left_ids": left_ids[:40],
+        "joined": len(joined_ids),
+        "left": len(left_ids),
+        "joined_ids": joined_ids[:50],
+        "left_ids": left_ids[:50],
         "minutes_since": round(minutes, 2),
         "joined_per_minute": per_min,
+        "left_per_minute": round(len(left_ids) / minutes, 2) if minutes > 0.02 else None,
         "peak": max(int(cur.get("total", 0)), int(prev.get("peak", 0)) if prev else 0),
+        "first": not bool(prev),
     }
+
+
+def _fmt_duration(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds} с"
+    minutes = seconds // 60
+    if minutes < 60:
+        return f"{minutes} мин"
+    hours, minutes = divmod(minutes, 60)
+    if hours < 24:
+        return f"{hours} ч {minutes} мин" if minutes else f"{hours} ч"
+    days, hours = divmod(hours, 24)
+    return f"{days} д {hours} ч" if hours else f"{days} д"
+
+
+def _bucket_stage_sessions(data: Dict[str, Any], profile_ids: List[str]) -> List[Dict[str, Any]]:
+    """Собирает сессии трибуны из снимков.
+
+    Сессия = непрерывный промежуток, когда на трибуне были люди.
+    Пауза длиннее SESSION_GAP_SECONDS (или пустая трибуна) закрывает сессию.
+    Приход/уход считаются по разнице участников между соседними замерами
+    одной и той же сессии.
+    """
+    sessions: List[Dict[str, Any]] = []
+    stages = data.get("stage_history", {}) or {}
+
+    for pid in profile_ids:
+        snaps = sorted(stages.get(pid, []) or [], key=lambda x: int(x.get("ts", 0)))
+        current: Optional[Dict[str, Any]] = None
+        prev_ts = None
+        prev_members: Optional[set] = None
+
+        for snap in snaps:
+            ts = int(snap.get("ts", 0))
+            total = int(snap.get("total", 0) or 0)
+            members = set(snap.get("members", []) or [])
+
+            if current is not None and (total == 0 or ts - int(current["end"]) > SESSION_GAP_SECONDS):
+                sessions.append(current)
+                current = None
+
+            if current is None:
+                if total == 0:
+                    prev_ts, prev_members = None, None
+                    continue
+                current = {
+                    "profile_id": pid,
+                    "name": snap.get("name", ""),
+                    "start": ts, "end": ts,
+                    "peak": total, "sum": total, "samples": 1,
+                    "joined": 0, "left": 0,
+                    "joined_ids": [], "left_ids": [],
+                    "members": members,
+                    "hands_peak": int(snap.get("hands", 0) or 0),
+                }
+                prev_ts, prev_members = ts, members
+                continue
+
+            # внутри сессии: разница с прошлым замером
+            if prev_members is not None:
+                joined = members - prev_members
+                left = prev_members - members
+                current["joined"] += len(joined)
+                current["left"] += len(left)
+                current["joined_ids"].extend(sorted(joined))
+                current["left_ids"].extend(sorted(left))
+
+            current["members"] = members
+            current["end"] = ts
+            current["peak"] = max(int(current["peak"]), total)
+            current["sum"] += total
+            current["samples"] += 1
+            current["hands_peak"] = max(int(current["hands_peak"]), int(snap.get("hands", 0) or 0))
+            prev_ts, prev_members = ts, members
+
+        if current is not None:
+            sessions.append(current)
+
+    result: List[Dict[str, Any]] = []
+    for item in sessions:
+        duration = max(1, int(item["end"]) - int(item["start"]))
+        avg = item["sum"] / item["samples"] if item["samples"] else 0
+        minutes = duration / 60.0
+        result.append({
+            "profile_id": item["profile_id"],
+            "name": item["name"],
+            "start": int(item["start"]),
+            "end": int(item["end"]),
+            "duration": duration,
+            "duration_human": _fmt_duration(duration),
+            "peak": int(item["peak"]),
+            "avg": round(avg, 1),
+            "joined": int(item["joined"]),
+            "left": int(item["left"]),
+            "samples": int(item["samples"]),
+            "joined_per_minute": round(item["joined"] / minutes, 2) if minutes >= 0.5 else None,
+            "left_per_minute": round(item["left"] / minutes, 2) if minutes >= 0.5 else None,
+            "turnover": round((item["joined"] + item["left"]) / max(1, item["peak"]), 2),
+            "hands_peak": int(item["hands_peak"]),
+        })
+    return sorted(result, key=lambda x: x["start"])
+
+
+def _median(values: List[float]) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    if len(ordered) % 2:
+        return float(ordered[mid])
+    return (ordered[mid - 1] + ordered[mid]) / 2.0
 
 
 def _push_history(data: Dict[str, Any], entry: Dict[str, Any]) -> None:
@@ -1989,97 +2106,141 @@ async def api_history_csv(sess: Dict[str, Any] = Depends(verify_session)):
 @app.get("/api/stage/stats")
 async def api_stage_stats(profile_id: str = "", hours: int = 24,
                           sess: Dict[str, Any] = Depends(verify_session)):
-    """Аналитика по трибуне: приход/уход, средние, темп, пик, по часам."""
+    """Аналитика трибуны: сессии, люди, темп прихода/ухода, пики, по часам."""
     data = init_storage()
+
+    # какие профили можно смотреть
     my_profiles = get_user_profiles(data, sess["username"])
     if sess.get("role") == "admin":
-        all_profiles: List[Dict[str, Any]] = []
         for arr in data.get("user_profiles", {}).values():
             if isinstance(arr, list):
-                all_profiles.extend(arr)
-        my_profiles = my_profiles + all_profiles
+                my_profiles = my_profiles + arr
     profiles_map = {p["id"]: p for p in my_profiles if p.get("id")}
 
-    hours = max(1, min(int(hours or 24), 24 * 30))
-    since = int(time.time()) - hours * 3600
+    hours = max(1, min(int(hours or 24), 24 * 90))
+    now = int(time.time())
+    since = now - hours * 3600
 
-    stages = data.get("stage_history", {})
+    stages = data.get("stage_history", {}) or {}
+    allowed = list(profiles_map.keys())
+    if profile_id:
+        allowed = [profile_id] if profile_id in stages else []
+    else:
+        allowed = [pid for pid in allowed if pid in stages] or list(stages.keys())
+
+    sessions = [x for x in _bucket_stage_sessions(data, allowed) if x["end"] >= since]
+
+    # история запусков за период
     hist = [h for h in data.get("parse_history", []) if int(h.get("ts", 0)) >= since]
     if sess.get("role") != "admin":
         hist = [h for h in hist if h.get("user") == sess["username"]]
     if profile_id:
         hist = [h for h in hist if h.get("profile_id") == profile_id]
-        stages = {profile_id: stages.get(profile_id, [])}
 
     totals = [int(h.get("total", 0)) for h in hist]
-    joined = sum(int(h.get("joined", 0)) for h in hist)
-    left = sum(int(h.get("left", 0)) for h in hist)
-    rates = [float(h["joined_per_minute"]) for h in hist if h.get("joined_per_minute") is not None]
     runs = len(hist)
 
-    # почасовые бакеты
+    joined = sum(x["joined"] for x in sessions)
+    left = sum(x["left"] for x in sessions)
+    peak = max((x["peak"] for x in sessions), default=0)
+    live = [x for x in sessions if x["end"] >= now - 1800]
+    current = max((x["peak"] for x in live), default=0)
+
+    # реальные темпы: по сессиям, взвешенно по длительности
+    rate_values = [x["joined_per_minute"] for x in sessions if x["joined_per_minute"] is not None]
+    total_minutes = sum(x["duration"] for x in sessions) / 60.0
+    avg_rate = round(joined / total_minutes, 2) if total_minutes > 0.5 else 0.0
+
+    durations = [x["duration"] for x in sessions]
+    avg_duration = round(sum(durations) / len(durations)) if durations else 0
+
+    # почасовые бакеты: приход/уход по замеру, заполненность по последнему замеру часа
     buckets: Dict[int, Dict[str, Any]] = {}
+    allowed_set = set(allowed)
+    snapshots = []
+    for pid in allowed_set:
+        for snap in (data.get("stage_history", {}) or {}).get(pid, []) or []:
+            ts = int(snap.get("ts", 0))
+            if ts >= since:
+                snapshots.append(snap)
+    snapshots.sort(key=lambda x: int(x.get("ts", 0)))
+
     for h in hist:
         ts = int(h.get("ts", 0))
         key = ts - (ts % 3600)
-        b = buckets.setdefault(key, {"ts": key, "runs": 0, "joined": 0, "left": 0, "total_sum": 0})
-        b["runs"] += 1
-        b["joined"] += int(h.get("joined", 0))
-        b["left"] += int(h.get("left", 0))
-        b["total_sum"] += int(h.get("total", 0))
+        b = buckets.setdefault(key, {"ts": key, "joined": 0, "left": 0, "peak": 0, "last": 0})
+        b["joined"] += int(h.get("joined", 0) or 0)
+        b["left"] += int(h.get("left", 0) or 0)
+        b["peak"] = max(b["peak"], int(h.get("total", 0) or 0))
+    for snap in snapshots:
+        key = int(snap.get("ts", 0)) - (int(snap.get("ts", 0)) % 3600)
+        b = buckets.setdefault(key, {"ts": key, "joined": 0, "left": 0, "peak": 0, "last": 0})
+        b["last"] = int(snap.get("total", 0) or 0)
+        b["peak"] = max(b["peak"], int(snap.get("total", 0) or 0))
+
     series = []
     for key in sorted(buckets):
         b = buckets[key]
         series.append({
             "ts": key,
             "label": time.strftime("%H:00", time.localtime(key)),
-            "runs": b["runs"],
             "joined": b["joined"],
             "left": b["left"],
-            "avg_total": round(b["total_sum"] / b["runs"], 1) if b["runs"] else 0,
+            "avg_total": b["last"] or b["peak"],
+            "peak": b["peak"],
         })
 
-    # сводка по профилям
+    # сводка по профилям — из сессий
     per_profile: Dict[str, Dict[str, Any]] = {}
-    for h in hist:
-        pid = h.get("profile_id", "")
-        p = per_profile.setdefault(pid, {
-            "profile_id": pid,
-            "name": h.get("profile_name") or profiles_map.get(pid, {}).get("name", "—"),
-            "runs": 0, "joined": 0, "left": 0, "total_sum": 0, "peak": 0, "last_ts": 0,
+    for x in sessions:
+        p = per_profile.setdefault(x["profile_id"], {
+            "profile_id": x["profile_id"],
+            "name": x["name"] or profiles_map.get(x["profile_id"], {}).get("name", "—"),
+            "sessions": 0, "joined": 0, "left": 0, "peak": 0,
+            "minutes": 0, "avg_sum": 0.0, "last_ts": 0,
         })
-        p["runs"] += 1
-        p["joined"] += int(h.get("joined", 0))
-        p["left"] += int(h.get("left", 0))
-        p["total_sum"] += int(h.get("total", 0))
-        p["peak"] = max(p["peak"], int(h.get("peak", 0) or h.get("total", 0)))
-        p["last_ts"] = max(p["last_ts"], int(h.get("ts", 0)))
+        p["sessions"] += 1
+        p["joined"] += x["joined"]
+        p["left"] += x["left"]
+        p["peak"] = max(p["peak"], x["peak"])
+        p["minutes"] += x["duration"] / 60.0
+        p["avg_sum"] += x["avg"]
+        p["last_ts"] = max(p["last_ts"], x["end"])
     for p in per_profile.values():
-        p["avg_total"] = round(p["total_sum"] / p["runs"], 1) if p["runs"] else 0
+        p["avg_total"] = round(p["avg_sum"] / p["sessions"], 1) if p["sessions"] else 0
+        p["duration_human"] = _fmt_duration(p["minutes"] * 60)
+        p.pop("avg_sum", None)
+        p.pop("minutes", None)
 
-    # самый «горячий» час
     hottest = max(series, key=lambda x: x["joined"]) if series else None
 
     return {
         "profile_id": profile_id,
         "hours": hours,
         "runs": runs,
+        "sessions": len(sessions),
         "avg_total": round(sum(totals) / runs, 1) if runs else 0,
-        "max_total": max(totals) if totals else 0,
+        "max_total": peak,
         "min_total": min(totals) if totals else 0,
+        "current": current,
         "joined": joined,
         "left": left,
         "net": joined - left,
-        "avg_joined": round(joined / runs, 2) if runs else 0,
-        "avg_left": round(left / runs, 2) if runs else 0,
-        "avg_rate": round(sum(rates) / len(rates), 2) if rates else 0,
-        "max_rate": round(max(rates), 2) if rates else 0,
+        "avg_joined": round(joined / len(sessions), 2) if sessions else 0,
+        "avg_left": round(left / len(sessions), 2) if sessions else 0,
+        "avg_rate": avg_rate,
+        "max_rate": max(rate_values) if rate_values else 0,
+        "median_rate": round(_median(rate_values), 2) if rate_values else 0,
+        "avg_session_duration": avg_duration,
+        "avg_session_duration_human": _fmt_duration(avg_duration),
         "hottest_hour": hottest,
-        "last": (hist[-1] if hist else None),
         "series": series,
-        "profiles": sorted(per_profile.values(), key=lambda x: x["runs"], reverse=True),
-        "available_profiles": [{"id": p["id"], "name": p.get("name", "—")}
-                               for p in profiles_map.values()],
+        "recent_sessions": sorted(sessions, key=lambda x: -x["start"])[:12],
+        "last": (hist[-1] if hist else None),
+        "peak_session": (max(sessions, key=lambda x: x["peak"]) if sessions else None),
+        "longest_session": (max(sessions, key=lambda x: x["duration"]) if sessions else None),
+        "profiles": sorted(per_profile.values(), key=lambda x: -x["sessions"]),
+        "available_profiles": [{"id": p["id"], "name": p.get("name", "—")} for p in profiles_map.values()],
     }
 
 
@@ -2435,64 +2596,94 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     <!-- ---------- Статистика трибуны ---------- -->
     <section id="tab-stage" class="tab-section">
-      <div class="black-card pad glow-border" style="margin-bottom:16px">
-        <div class="head-row">
-          <h2><i data-ico="activity"></i> Динамика трибуны <span class="live-dot" style="margin-left:6px"></span></h2>
-          <div class="row-actions" style="gap:10px;flex-wrap:wrap">
-            <select id="stageProfileSel" class="select-field" style="min-width:200px" onchange="loadStageStats()"></select>
-            <div class="segmented" id="stageRangeSeg">
-              <button class="active" onclick="setStageRange(24, this)">24 ч</button>
-              <button onclick="setStageRange(72, this)">3 дня</button>
-              <button onclick="setStageRange(168, this)">7 дней</button>
-              <button onclick="setStageRange(720, this)">30 дней</button>
+      <div class="stage-hero">
+        <div class="hero-glow"></div>
+        <div class="hero-main">
+          <div class="hero-top">
+            <span class="eyebrow"><span class="live-dot"></span> live-аналитика трибуны</span>
+            <div class="hero-controls">
+              <select id="stageProfileSel" class="select-field" onchange="loadStageStats()"></select>
+              <div class="segmented" id="stageRangeSeg">
+                <button class="active" onclick="setStageRange(24, this)">24 ч</button>
+                <button onclick="setStageRange(72, this)">3 дня</button>
+                <button onclick="setStageRange(168, this)">7 дней</button>
+                <button onclick="setStageRange(720, this)">30 дней</button>
+              </div>
+              <button class="btn btn-outline btn-icon" onclick="loadStageStats()" title="Обновить"><i data-ico="refresh"></i></button>
             </div>
-            <button class="btn btn-outline btn-icon" onclick="loadStageStats()" title="Обновить"><i data-ico="refresh"></i></button>
           </div>
+          <div class="hero-figure">
+            <div class="hero-value"><span id="smNow">0</span><span class="hero-unit">чел</span></div>
+            <div class="hero-caption" id="smNowSub">на трибуне сейчас</div>
+          </div>
+          <div class="hero-rings" id="heroRings"></div>
         </div>
-        <p class="muted" style="margin:0 0 14px">Приход и уход считаются по разнице между замерами: запускайте парсинг одной трибуны несколько раз, и здесь появится динамика.</p>
-
-        <div class="metrics" id="stageMetrics">
-          <div class="metric"><div class="metric-label"><i data-ico="users"></i> Сейчас на трибуне</div>
-            <div class="metric-value" id="smNow">0</div><div class="metric-sub" id="smNowSub">замеров: 0</div></div>
-          <div class="metric"><div class="metric-label"><i data-ico="trendingUp"></i> Средняя заполненность</div>
-            <div class="metric-value" id="smAvg">0</div><div class="metric-sub" id="smAvgSub">пик 0</div></div>
-          <div class="metric"><div class="metric-label"><i data-ico="userPlus"></i> Пришло</div>
-            <div class="metric-value" id="smJoined" style="color:rgb(var(--ok-rgb))">0</div><div class="metric-sub" id="smJoinedSub">в среднем 0 / замер</div></div>
-          <div class="metric"><div class="metric-label"><i data-ico="userMinus"></i> Ушло</div>
-            <div class="metric-value" id="smLeft" style="color:rgb(var(--bad-rgb))">0</div><div class="metric-sub" id="smLeftSub">в среднем 0 / замер</div></div>
-          <div class="metric"><div class="metric-label"><i data-ico="gauge"></i> Темп прихода</div>
-            <div class="metric-value" id="smRate">0 <span class="unit">чел/мин</span></div><div class="metric-sub" id="smRateSub">макс 0</div></div>
-          <div class="metric"><div class="metric-label"><i data-ico="activity"></i> Баланс</div>
-            <div class="metric-value" id="smNet">0</div><div class="metric-sub" id="smNetSub">пришло минус ушло</div></div>
-        </div>
+        <div class="hero-side" id="stageMini"></div>
       </div>
 
-      <div class="grid-2" style="margin-bottom:16px">
-        <div class="black-card pad">
-          <div class="head-row"><h2><i data-ico="chart"></i> По часам</h2>
-            <div class="row-actions"><span class="badge b-on">пришло</span><span class="badge b-off">ушло</span></div>
+      <div class="kpi-row" id="stageKpi"></div>
+
+      <div class="dash-grid">
+        <div class="panel panel-wide">
+          <div class="panel-head">
+            <div><h3><i data-ico="chart"></i> Поток людей по часам</h3>
+              <p class="panel-sub">пришло и ушло за каждый час периода</p></div>
+            <div class="legend"><span class="lg lg-in">пришло</span><span class="lg lg-out">ушло</span></div>
           </div>
           <div id="stageChart" class="chart"></div>
           <div id="stageChartX" class="chart-x"></div>
         </div>
-        <div class="black-card pad">
-          <div class="head-row"><h2><i data-ico="wave"></i> Заполненность</h2></div>
-          <div id="stageSparkWrap" style="min-height:60px"></div>
-          <div id="stageHottest" class="muted" style="margin-top:10px"></div>
+        <div class="panel">
+          <div class="panel-head"><div><h3><i data-ico="wave"></i> Заполненность</h3>
+            <p class="panel-sub" id="stageSparkSub">средняя по замерам</p></div></div>
+          <div id="stageSparkWrap"></div>
         </div>
       </div>
 
-      <div class="grid-2">
-        <div class="black-card pad">
-          <div class="head-row"><h2><i data-ico="arrowsUpDown"></i> Последний замер</h2></div>
+      <div class="dash-grid">
+        <div class="panel panel-wide">
+          <div class="panel-head"><div><h3><i data-ico="timer"></i> Сессии трибуны</h3>
+            <p class="panel-sub">непрерывный заход людей: длительность, пик, темп</p></div>
+            <span class="badge b-soft" id="sessionsBadge">0</span></div>
+          <div id="stageSessions" class="session-list"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><div><h3><i data-ico="layers"></i> По профилям</h3>
+            <p class="panel-sub">пришло и ушло за период</p></div></div>
+          <div id="stageProfiles" class="profile-list"></div>
+          <div class="panel-split"></div>
+          <div class="panel-head"><div><h3><i data-ico="zap"></i> Активность</h3></div></div>
+          <div id="stageActivity" class="activity-list"></div>
+        </div>
+      </div>
+
+      <div class="dash-grid">
+        <div class="panel">
+          <div class="panel-head"><div><h3><i data-ico="pulse"></i> Последний замер</h3>
+            <p class="panel-sub" id="stageFlowSub">—</p></div></div>
           <div class="flow" id="stageFlow">
             <div class="flow-col"><h4><i data-ico="userPlus"></i> Пришли</h4><div id="flowIn" class="muted">—</div></div>
             <div class="flow-col"><h4><i data-ico="userMinus"></i> Ушли</h4><div id="flowOut" class="muted">—</div></div>
           </div>
+          <div class="flow-now">
+            <div class="fn-label">Сейчас на трибуне</div>
+            <div class="fn-value" id="flowNow">—</div>
+            <div class="fn-bar"><span id="flowNowBar" style="width:0%"></span></div>
+            <div class="fn-foot" id="flowNowFoot">—</div>
+          </div>
         </div>
-        <div class="black-card pad">
-          <div class="head-row"><h2><i data-ico="layers"></i> По профилям</h2></div>
-          <div id="stageProfiles" class="list-box"></div>
+        <div class="panel">
+          <div class="panel-head"><div><h3><i data-ico="flame"></i> Рекорды периода</h3></div></div>
+          <div id="stageRecords" class="record-list"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><div><h3><i data-ico="info"></i> Как читать</h3></div></div>
+          <ul class="hint-list">
+            <li><b>Сессия</b> — пока на трибуне есть люди. Пауза 15 мин закрывает сессию.</li>
+            <li><b>Пришло / ушло</b> — по разнице участников между замерами одной сессии.</li>
+            <li><b>Темп</b> — новые люди в минуту, считается по длительности сессии.</li>
+            <li><b>Оборот</b> — сколько людей сменилось на одного зрителя.</li>
+          </ul>
         </div>
       </div>
     </section>
@@ -2830,10 +3021,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         });
         tabs.forEach(b => b.classList.remove('active'));
         const sec = document.getElementById(tabId);
+        if (!sec) return;
         sec.setAttribute('data-dir', dir);
         sec.classList.add('active');
-        btn.classList.add('active');
-        btn.scrollIntoView({ block: 'nearest', inline: 'center', behavior: 'smooth' });
+        if (btn) {
+            btn.classList.add('active');
+            btn.scrollIntoView({ block: 'nearest', inline: 'center', behavior: 'smooth' });
+        } else {
+            tabs.forEach(b => b.classList.toggle('active', b.dataset.tab === tabId));
+        }
 
         if (tabId === 'tab-stats') loadAdminStats();
         if (tabId === 'tab-users') loadAdminUsers();
@@ -3256,7 +3452,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const profileId = sel.value || '';
         try {
             const st = await api(`/api/stage/stats?hours=${stageRange}&profile_id=${encodeURIComponent(profileId)}`);
-            // список профилей
             const wanted = (st.available_profiles || []).map(p => p.id + '|' + p.name).join(',');
             if (sel.dataset.filled !== wanted) {
                 const opts = ['<option value="">Все трибуны</option>']
@@ -3266,24 +3461,73 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 sel.value = profileId;
             }
 
-            const nowVal = (st.series && st.series.length) ? st.series[st.series.length - 1].avg_total : 0;
-            document.getElementById('smNow').textContent = fmtNum(nowVal);
-            document.getElementById('smNowSub').textContent = `замеров: ${st.runs}`;
-            document.getElementById('smAvg').textContent = fmtNum(st.avg_total);
-            document.getElementById('smAvgSub').textContent = `минимум ${st.min_total} · максимум ${st.max_total}`;
-            document.getElementById('smJoined').textContent = '+' + fmtNum(st.joined);
-            document.getElementById('smJoinedSub').textContent = `в среднем ${fmtNum(st.avg_joined)} / замер`;
-            document.getElementById('smLeft').textContent = '−' + fmtNum(st.left);
-            document.getElementById('smLeftSub').textContent = `в среднем ${fmtNum(st.avg_left)} / замер`;
-            document.getElementById('smRate').innerHTML = fmtNum(st.avg_rate) + ' <span class="unit">чел/мин</span>';
-            document.getElementById('smRateSub').textContent = `максимум ${fmtNum(st.max_rate)}`;
-            const net = document.getElementById('smNet');
-            net.textContent = (st.net > 0 ? '+' : '') + fmtNum(st.net);
-            net.style.color = st.net > 0 ? 'rgb(var(--ok-rgb))' : st.net < 0 ? 'rgb(var(--bad-rgb))' : '';
+            const live = st.current || (st.series.length ? st.series[st.series.length - 1].avg_total : 0);
+            countTo('smNow', live);
+            document.getElementById('smNowSub').textContent = st.sessions
+                ? `сейчас на трибуне · сессий за период: ${st.sessions}`
+                : 'на трибуне сейчас';
 
+            // мини-сводка справа
+            document.getElementById('stageMini').innerHTML = [
+                ['trendingUp', 'Средняя', fmtNum(st.avg_total) + ' чел'],
+                ['flame', 'Пик', fmtNum(st.max_total) + ' чел'],
+                ['timer', 'Средняя сессия', st.avg_session_duration_human || '—'],
+                ['activity', 'Замеров', fmtNum(st.runs)]
+            ].map(([ic, label, val]) => `<div class="mini-row"><i data-ico="${ic}"></i>
+                <span>${label}</span><b>${val}</b></div>`).join('');
+
+            // KPI
+            const kpi = [
+                { ico: 'userPlus', label: 'Пришло', value: '+' + fmtNum(st.joined), tone: 'ok',
+                  sub: `${fmtNum(st.avg_joined)} на сессию` },
+                { ico: 'userMinus', label: 'Ушло', value: '−' + fmtNum(st.left), tone: 'bad',
+                  sub: `${fmtNum(st.avg_left)} на сессию` },
+                { ico: 'gauge', label: 'Темп прихода', value: fmtNum(st.avg_rate), unit: 'чел/мин', tone: '',
+                  sub: `медиана ${fmtNum(st.median_rate)} · макс ${fmtNum(st.max_rate)}` },
+                { ico: 'activity', label: 'Баланс', value: (st.net > 0 ? '+' : '') + fmtNum(st.net),
+                  tone: st.net > 0 ? 'ok' : st.net < 0 ? 'bad' : '', sub: 'пришло минус ушло' },
+                { ico: 'door', label: 'Сессий', value: fmtNum(st.sessions), tone: '',
+                  sub: 'по ' + (stageRange >= 24 ? Math.round(stageRange / 24) + ' дн' : stageRange + ' ч') }
+            ];
+            document.getElementById('stageKpi').innerHTML = kpi.map((k, i) => `
+                <div class="kpi ${k.tone}" style="--i:${i}">
+                    <div class="kpi-top"><i data-ico="${k.ico}"></i><span>${k.label}</span></div>
+                    <div class="kpi-value">${k.value}${k.unit ? `<em>${k.unit}</em>` : ''}</div>
+                    <div class="kpi-sub">${k.sub}</div>
+                </div>`).join('');
+
+            // кольца в герое
+            const ringMax = Math.max(1, st.max_total || 1);
+            const ringAvg = st.avg_total || 0;
+            const ringRate = Math.min(1, (st.avg_rate || 0) / Math.max(0.5, st.max_rate || 1));
+            document.getElementById('heroRings').innerHTML = [
+                { label: 'заполненность', val: Math.round((live / ringMax) * 100), txt: Math.round((live / ringMax) * 100) + '%' },
+                { label: 'средняя', val: Math.round((ringAvg / ringMax) * 100), txt: fmtNum(ringAvg) },
+                { label: 'темп', val: Math.round(ringRate * 100), txt: fmtNum(st.avg_rate) }
+            ].map((r, i) => {
+                const r0 = 34, c = 2 * Math.PI * r0;
+                return `<div class="ring" style="--i:${i}">
+                    <svg viewBox="0 0 80 80"><circle class="ring-bg" cx="40" cy="40" r="${r0}"></circle>
+                    <circle class="ring-fg" cx="40" cy="40" r="${r0}" style="stroke-dasharray:${c};stroke-dashoffset:${c};--target:${c - (c * Math.min(100, r.val)) / 100}"></circle></svg>
+                    <div class="ring-txt"><b>${r.txt}</b><span>${r.label}</span></div></div>`;
+            }).join('');
+
+            // последний замер
             const last = st.last || null;
             const inBox = document.getElementById('flowIn');
             const outBox = document.getElementById('flowOut');
+            const nowTotal = last ? (last.total || 0) : 0;
+            const maxAll = Math.max(1, st.max_total || 1);
+            const fn = document.getElementById('flowNow');
+            if (fn) {
+                countTo('flowNow', nowTotal);
+                document.getElementById('flowNowBar').style.width = Math.min(100, (nowTotal / maxAll) * 100) + '%';
+                document.getElementById('flowNowFoot').textContent =
+                    `из пика ${fmtNum(st.max_total)} чел · ${Math.round((nowTotal / maxAll) * 100)}%`;
+            }
+            document.getElementById('stageFlowSub').textContent = last
+                ? `${fmtDate(last.ts)} · на трибуне ${last.total} · +${last.joined} / −${last.left}`
+                : 'замеров пока не было';
             if (last) {
                 inBox.innerHTML = last.joined
                     ? `<div class="flow-item in">${ico('userPlus')} +${last.joined}<span class="badge-mini">${fmtDate(last.ts)}</span></div>`
@@ -3298,44 +3542,122 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
             drawStageChart(st.series || []);
             drawSpark(st.series || []);
-            document.getElementById('stageHottest').innerHTML = st.hottest_hour
-                ? `Пик прихода: <b>${esc(st.hottest_hour.label)}</b> — ${st.hottest_hour.joined} чел.`
-                : 'Пока нет данных для графика — запустите парсинг трибуны.';
+            document.getElementById('stageSparkSub').textContent = st.hottest_hour
+                ? `пик прихода в ${st.hottest_hour.label}` : 'средняя по замерам';
 
-            document.getElementById('stageProfiles').innerHTML = (st.profiles && st.profiles.length)
-                ? st.profiles.map(p => `
-                    <div class="row-card"><div class="row-main">
-                        <div class="row-title">${esc(p.name)}
-                            <span class="badge b-on">${p.runs} замеров</span>
-                            ${p.peak ? `<span class="badge b-warn">пик ${p.peak}</span>` : ''}
+            // сессии
+            const sess = st.recent_sessions || [];
+            document.getElementById('sessionsBadge').textContent = `${sess.length} из ${st.sessions}`;
+            document.getElementById('stageSessions').innerHTML = sess.length
+                ? sess.map((x, i) => `
+                    <div class="session" style="--i:${i}">
+                        <div class="session-bar">
+                            <div class="session-name">${esc(x.name || '—')}</div>
+                            <div class="session-dur">${x.duration_human}</div>
                         </div>
-                        <div class="row-sub">средняя ${p.avg_total} · пришло ${p.joined} · ушло ${p.left} · последний ${fmtDate(p.last_ts)}</div>
-                    </div></div>`).join('')
-                : `<div class="empty"><div class="empty-ico">${ico('layers')}</div><h4>Нет замеров</h4><p>Запустите парсинг — статистика появится здесь.</p></div>`;
+                        <div class="session-stats">
+                            <span class="ss in">${ico('userPlus')} +${x.joined}</span>
+                            <span class="ss out">${ico('userMinus')} −${x.left}</span>
+                            <span class="ss">${ico('flame')} пик ${x.peak}</span>
+                            <span class="ss">${ico('gauge')} ${x.joined_per_minute == null ? '—' : fmtNum(x.joined_per_minute)}/мин</span>
+                            <span class="ss">${ico('repeat')} оборот ${x.turnover}</span>
+                        </div>
+                        <div class="session-when">${fmtDate(x.start)} — ${fmtDate(x.end)}</div>
+                    </div>`).join('')
+                : `<div class="empty"><div class="empty-ico">${ico('timer')}</div>
+                    <h4>Пока нет сессий</h4><p>Запустите парсинг трибуны — сессии появятся сами.</p></div>`;
+
+            // профили
+            const maxP = Math.max(1, ...(st.profiles || []).map(p => Math.max(p.joined, p.left)));
+            document.getElementById('stageProfiles').innerHTML = (st.profiles && st.profiles.length)
+                ? st.profiles.map((p, i) => `
+                    <div class="prow" style="--i:${i}">
+                        <div class="prow-main"><b>${esc(p.name)}</b>
+                            <span class="muted">${p.sessions} сессий · ${p.duration_human}</span></div>
+                        <div class="prow-bars">
+                            <span class="pb pb-in" style="width:${(p.joined / maxP) * 100}%" title="пришло ${p.joined}"></span>
+                            <span class="pb pb-out" style="width:${(p.left / maxP) * 100}%" title="ушло ${p.left}"></span>
+                        </div>
+                        <div class="prow-nums"><span class="in">+${p.joined}</span><span class="out">−${p.left}</span>
+                            <span class="muted">пик ${p.peak} · средняя ${fmtNum(p.avg_total)}</span></div>
+                    </div>`).join('')
+                : `<div class="empty"><div class="empty-ico">${ico('layers')}</div><h4>Нет данных</h4></div>`;
+
+            // лента активности периода (из сессий и последнего замера)
+            const feed = [];
+            if (last) feed.push({ ico: 'pulse', text: `Замер: ${last.total} на трибуне, +${last.joined} / −${last.left}`, ts: last.ts, tone: 'p' });
+            sess.slice(0, 4).forEach(x => feed.push({ ico: 'door', text: `Сессия «${x.name}» — ${x.duration_human}, пик ${x.peak}`, ts: x.end, tone: '' }));
+            if (st.hottest_hour) feed.push({ ico: 'flame', text: `Пик прихода в ${st.hottest_hour.label} (+${st.hottest_hour.joined})`, ts: st.hottest_hour.ts, tone: 'warn' });
+            document.getElementById('stageActivity').innerHTML = feed.length
+                ? feed.map((f, i) => `<div class="act ${f.tone}" style="--i:${i}">
+                    <i data-ico="${f.ico}"></i><div><p>${esc(f.text)}</p><span>${fmtDate(f.ts)}</span></div></div>`).join('')
+                : '<p class="muted" style="margin:0">Пока тихо.</p>';
+
+            // рекорды
+            const recs = [
+                ['flame', 'Пик заполненности', fmtNum(st.max_total) + ' чел'],
+                ['timer', 'Самая долгая сессия', st.longest_session ? st.longest_session.duration_human : '—'],
+                ['gauge', 'Максимальный темп', fmtNum(st.max_rate) + ' /мин'],
+                ['userPlus', 'Больше всего пришло', sess.length ? Math.max(...sess.map(x => x.joined)) + ' чел' : '—'],
+                ['hand', 'Пик поднятых рук', st.last && st.last.hands ? fmtNum(st.last.hands) + ' чел' : '—'],
+                ['trendingUp', 'Средний онлайн', fmtNum(st.avg_total) + ' чел']
+            ];
+            document.getElementById('stageRecords').innerHTML = recs.map(([ic, label, val], i) => `
+                <div class="rec" style="--i:${i}"><i data-ico="${ic}"></i><span>${label}</span><b>${val}</b></div>`).join('');
+
+            PIcons(document.getElementById('tab-stage'));
+            requestAnimationFrame(() => {
+                document.querySelectorAll('#heroRings .ring-fg').forEach(c => {
+                    c.style.strokeDashoffset = getComputedStyle(c).getPropertyValue('--target');
+                });
+            });
         } catch (err) {
             toast(err.message, 'err');
         }
+    }
+
+    // плавный счётчик для крупных цифр
+    function countTo(id, value) {
+        const el = document.getElementById(id);
+        if (!el) return;
+        const from = parseFloat(String(el.textContent).replace(/[^\d.-]/g, '')) || 0;
+        const to = Number(value) || 0;
+        if (window.matchMedia('(prefers-reduced-motion: reduce)').matches || document.documentElement.dataset.fx === 'lite') {
+            el.textContent = fmtNum(to); return;
+        }
+        const t0 = performance.now(), dur = 700;
+        cancelAnimationFrame(el._raf);
+        const tick = (t) => {
+            const k = Math.min(1, (t - t0) / dur);
+            const e = 1 - Math.pow(1 - k, 3);
+            el.textContent = fmtNum(Math.round(from + (to - from) * e));
+            if (k < 1) el._raf = requestAnimationFrame(tick);
+        };
+        el._raf = requestAnimationFrame(tick);
     }
 
     function drawStageChart(series) {
         const chart = document.getElementById('stageChart');
         const xlab = document.getElementById('stageChartX');
         if (!series.length) {
-            chart.innerHTML = `<div class="empty" style="width:100%"><div class="empty-ico">${ico('chart')}</div><h4>Нет данных</h4><p>Запустите парсинг несколько раз.</p></div>`;
+            chart.innerHTML = `<div class="empty" style="width:100%"><div class="empty-ico">${ico('chart')}</div>
+                <h4>Нет данных</h4><p>Запустите парсинг несколько раз.</p></div>`;
             xlab.innerHTML = '';
             return;
         }
         const maxV = Math.max(1, ...series.map(s => Math.max(s.joined, s.left)));
-        chart.innerHTML = series.map((s, i) => {
-            const hIn = Math.round((s.joined / maxV) * 100);
-            const hOut = Math.round((s.left / maxV) * 100);
-            return `<div class="bar-wrap">
-                <div class="tip">${esc(s.label)} · +${s.joined} / −${s.left} · средняя ${s.avg_total}</div>
-                <div class="bar joined" style="height:${Math.max(hIn, 2)}%;animation-delay:${i * 25}ms"></div>
-                <div class="bar left" style="height:${Math.max(hOut, 2)}%;animation-delay:${i * 25 + 60}ms;margin-top:2px"></div>
+        const show = series.slice(-24);
+        chart.innerHTML = show.map((s, i) => {
+            const hIn = (s.joined / maxV) * 100;
+            const hOut = (s.left / maxV) * 100;
+            return `<div class="bar-wrap" style="--i:${i}">
+                <div class="tip"><b>${esc(s.label)}</b><span>+${s.joined} пришло</span>
+                    <span>−${s.left} ушло</span><span>на трибуне ${s.avg_total}</span></div>
+                <div class="bar joined" style="height:${Math.max(hIn, 1.5)}%"></div>
+                <div class="bar left" style="height:${Math.max(hOut, 1.5)}%"></div>
             </div>`;
         }).join('');
-        xlab.innerHTML = series.map(s => `<span>${esc(s.label)}</span>`).join('');
+        xlab.innerHTML = show.map(s => `<span>${esc(s.label)}</span>`).join('');
     }
 
     function drawSpark(series) {
