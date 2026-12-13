@@ -1908,6 +1908,7 @@ def _member_ids(raw: Any) -> List[str]:
 
 HISTORY_LIMIT = 500          # сколько запусков хранить всего
 SESSION_GAP_SECONDS = 900    # пустая трибуна дольше 15 минут закрывает сессию
+STAGE_STATS_PUBLIC = False   # экран «Статистика трибуны» открыт только админу (пока в разработке)
 STAGE_SNAPSHOT_LIMIT = 400   # сколько замеров хранить по одной трибуне
 
 
@@ -2107,6 +2108,9 @@ async def api_history_csv(sess: Dict[str, Any] = Depends(verify_session)):
 async def api_stage_stats(profile_id: str = "", hours: int = 24,
                           sess: Dict[str, Any] = Depends(verify_session)):
     """Аналитика трибуны: сессии, люди, темп прихода/ухода, пики, по часам."""
+    if not STAGE_STATS_PUBLIC and sess.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Статистика трибуны пока в разработке")
+
     data = init_storage()
 
     # какие профили можно смотреть
@@ -2433,8 +2437,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <button class="tab-btn" data-tab="tab-me" onclick="switchTab('tab-me', this)">
       <i data-ico="user"></i> Мой профиль
     </button>
-    <button class="tab-btn" data-tab="tab-stage" onclick="switchTab('tab-stage', this)">
-      <i data-ico="activity"></i> Статистика трибуны
+    <button class="tab-btn" data-tab="tab-stage" id="stageTabBtn" onclick="switchTab('tab-stage', this)">
+      <i data-ico="activity"></i> Статистика трибуны <span class="count count-soon">beta</span>
     </button>
     <button class="tab-btn" data-tab="tab-history" onclick="switchTab('tab-history', this)">
       <i data-ico="history"></i> История
@@ -2454,9 +2458,25 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     <!-- ---------- Парсинг ---------- -->
     <section id="tab-parser" class="tab-section active">
+      <div class="hero-banner">
+        <div class="hb-glow"></div>
+        <div class="hb-left">
+          <span class="eyebrow"><span class="live-dot"></span> трибуна под контролем</span>
+          <h1>Парсинг трибуны</h1>
+          <p>Участники, роли, White List и поднятые руки — одним запуском, без ручной сверки.</p>
+          <div class="hb-badges">
+            <span class="hb-badge"><i data-ico="zap"></i> за пару секунд</span>
+            <span class="hb-badge"><i data-ico="shield"></i> без бана</span>
+            <span class="hb-badge"><i data-ico="history"></i> история запусков</span>
+          </div>
+        </div>
+        <div class="hb-right">
+          <div class="hb-ring" id="hbRing"><b id="hbCount">0</b><span>на трибуне</span></div>
+        </div>
+      </div>
       <div class="grid-parser">
         <div class="black-card pad">
-          <div class="head-row"><h2><i data-ico="zap"></i> Параметры</h2></div>
+          <div class="head-row"><div class="card-label">Параметры запуска</div></div>
 
           <div class="input-group">
             <label for="selectSlot">Слот подключения</label>
@@ -2475,12 +2495,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <button id="runParseBtn" onclick="runParser()" class="btn btn-primary btn-lg btn-block">
             <i data-ico="radar"></i> Запустить парсинг
           </button>
+
+          <div class="parse-status" id="parseStatus">
+            <span class="ps-dot"></span>
+            <div><b id="psTitle">Готово к запуску</b><span id="psSub">Слот и профиль выбраны — можно стартовать</span></div>
+          </div>
         </div>
 
         <div class="black-card pad">
           <div class="head-row">
-            <h2><i data-ico="terminal"></i> Результат</h2>
+            <div class="card-label">Результат</div>
             <div class="row-actions">
+              <button onclick="toggleRaw()" class="btn btn-outline" id="rawBtn"><i data-ico="terminal"></i> Сырой текст</button>
               <button onclick="copyOut()" class="btn btn-outline"><i data-ico="copy"></i> Копировать</button>
               <button onclick="saveTxt()" class="btn btn-outline"><i data-ico="download"></i> .txt</button>
             </div>
@@ -2495,16 +2521,32 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <div class="stat-item"><div class="stat-n" id="stHand">0</div><div class="stat-t">Подняли руку</div></div>
           </div>
 
-          <textarea id="parseOut" class="out-area" readonly placeholder="Результат парсинга появится здесь…"></textarea>
+          <div class="out-wrap">
+            <div class="member-board" id="memberBoard"></div>
+            <textarea id="parseOut" class="out-area raw-out" readonly placeholder=""></textarea>
+            <div class="out-empty" id="outEmpty">
+              <div class="oe-ico"><i data-ico="radar"></i></div>
+              <b>Здесь будет результат</b>
+              <span>Нажмите «Запустить парсинг» — список участников, роли и метрики появятся сразу.</span>
+            </div>
+          </div>
         </div>
       </div>
     </section>
 
     <!-- ---------- Профили ---------- -->
     <section id="tab-profiles" class="tab-section">
+      <div class="page-head">
+        <div><h1><i data-ico="sliders"></i> Профили трибун</h1>
+          <p>Каждая трибуна — ID канала и ID роли. Сохраните один раз и парсите в клик</p></div>
+        <div class="head-stats">
+          <div class="hs"><b id="profCount">0</b><span>профилей</span></div>
+          <div class="hs"><b id="profReady">0</b><span>готовы</span></div>
+        </div>
+      </div>
       <div class="grid-2">
-        <div class="black-card pad">
-          <div class="head-row"><h2><i data-ico="folder"></i> Новый профиль</h2></div>
+        <div class="black-card pad card-sticky">
+
           <form id="profileForm">
             <div class="input-group">
               <label for="profName">Название</label>
@@ -2522,47 +2564,82 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           </form>
         </div>
         <div class="black-card pad">
-          <div class="head-row"><h2><i data-ico="list"></i> Мои профили</h2></div>
-          <div id="profilesList" class="list-box"></div>
+
+          <div class="list-toolbar">
+            <div class="search-box">
+              <i data-ico="search"></i>
+              <input type="text" id="profSearch" placeholder="Поиск по названию или ID" oninput="filterProfiles()">
+            </div>
+            <div class="view-switch">
+              <button class="vs-btn is-on" data-view="grid" onclick="setProfView('grid')" title="Плитка"><i data-ico="grid"></i></button>
+              <button class="vs-btn" data-view="list" onclick="setProfView('list')" title="Список"><i data-ico="list"></i></button>
+            </div>
+          </div>
+          <div id="profilesList" class="pcard-grid"></div>
         </div>
       </div>
     </section>
 
     <!-- ---------- Списки ---------- -->
     <section id="tab-lists" class="tab-section">
+      <div class="page-head">
+        <div><h1><i data-ico="filter"></i> White / Black List</h1>
+          <p>Белый список — свои, чёрный — те, кого помечаем отдельно</p></div>
+        <div class="head-stats">
+          <div class="hs ok"><b id="wlCount">0</b><span>в белом</span></div>
+          <div class="hs bad"><b id="blCount">0</b><span>в чёрном</span></div>
+        </div>
+      </div>
       <div class="grid-2">
-        <div class="black-card pad">
-          <div class="head-row"><h2><i data-ico="userCheck"></i> White List</h2></div>
-          <div class="row-actions" style="gap:8px">
+        <div class="black-card pad list-card wl-card">
+          <div class="lc-head">
+            <span class="lc-ico"><i data-ico="userCheck"></i></span>
+            <div><b>White List</b><span>свои люди на трибуне</span></div>
+          </div>
+          <div class="lc-add">
             <input type="text" id="wlInput" class="input-field mono" inputmode="numeric" placeholder="ID пользователя">
             <button onclick="addListId('whitelist')" class="btn btn-emerald"><i data-ico="plus"></i> Добавить</button>
           </div>
           <div id="wlChips" class="chips"></div>
+          <div class="lc-stats"><b id="wlStat">0</b> ID сохранено</div>
         </div>
-        <div class="black-card pad">
-          <div class="head-row"><h2><i data-ico="ban"></i> Black List</h2></div>
-          <div class="row-actions" style="gap:8px">
+        <div class="black-card pad list-card bl-card">
+          <div class="lc-head">
+            <span class="lc-ico"><i data-ico="ban"></i></span>
+            <div><b>Black List</b><span>помечаем отдельно</span></div>
+          </div>
+          <div class="lc-add">
             <input type="text" id="blInput" class="input-field mono" inputmode="numeric" placeholder="ID пользователя">
             <button onclick="addListId('blacklist')" class="btn btn-danger"><i data-ico="plus"></i> Добавить</button>
           </div>
           <div id="blChips" class="chips"></div>
+          <div class="lc-stats"><b id="blStat">0</b> ID сохранено</div>
         </div>
       </div>
     </section>
 
     <!-- ---------- Мой профиль ---------- -->
     <section id="tab-me" class="tab-section">
+      <div class="page-head">
+        <div><h1><i data-ico="user"></i> Мой профиль</h1>
+          <p>Данные аккаунта, пароль и активные сессии</p></div>
+      </div>
+      <div class="me-hero">
+        <div class="me-glow"></div>
+        <span class="avatar xl me-av" id="meAvatar">?</span>
+        <div class="me-meta">
+          <div class="me-name" id="meName">—</div>
+          <div class="me-id" id="meId">ID: —</div>
+          <div class="me-tags"><span class="badge" id="meRole">user</span></div>
+        </div>
+        <div class="me-rings">
+          <div class="mr"><b id="meSessCount">0</b><span>сессий</span></div>
+          <div class="mr"><b id="meDays">0</b><span>дней в системе</span></div>
+        </div>
+      </div>
       <div class="grid-2">
         <div class="black-card pad">
-          <div class="head-row"><h2><i data-ico="id"></i> Аккаунт</h2></div>
-          <div style="display:flex;align-items:center;gap:14px;margin-bottom:18px">
-            <span class="avatar xl" id="meAvatar">?</span>
-            <div>
-              <div style="font-size:17px;font-weight:700" id="meName">—</div>
-              <div class="row-sub" id="meId">ID: —</div>
-              <div style="margin-top:6px"><span class="badge" id="meRole">user</span></div>
-            </div>
-          </div>
+          <div class="card-label">Аккаунт</div>
           <div class="kv">
             <div class="kv-row"><span class="k">Зарегистрирован</span><span class="v" id="meCreated">—</span></div>
             <div class="kv-row"><span class="k">Последний вход</span><span class="v" id="meLastLogin">—</span></div>
@@ -2574,7 +2651,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
 
         <div class="black-card pad">
-          <div class="head-row"><h2><i data-ico="lock"></i> Смена пароля</h2></div>
+          <div class="card-label">Смена пароля</div>
           <form id="pwForm">
             <div class="input-group">
               <label for="oldPw">Текущий пароль</label>
@@ -2588,7 +2665,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             </div>
             <button type="submit" class="btn btn-primary btn-block"><i data-ico="shield"></i> Сменить пароль</button>
           </form>
-          <div class="head-row" style="margin-top:22px"><h2><i data-ico="fingerprint"></i> Мои сессии</h2></div>
+          <div class="head-row" style="margin-top:22px"><div class="card-label">Мои сессии</div></div>
           <div id="mySessions" class="list-box"></div>
         </div>
       </div>
@@ -2596,6 +2673,28 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     <!-- ---------- Статистика трибуны ---------- -->
     <section id="tab-stage" class="tab-section">
+      <div id="stageLocked" class="locked-screen" style="display:none">
+        <div class="locked-card">
+          <div class="locked-glow"></div>
+          <div class="locked-ico"><i data-ico="sparkles"></i></div>
+          <span class="locked-badge">в разработке</span>
+          <h2>Статистика трибуны скоро появится</h2>
+          <p>Мы собираем метрики по-новому: сессии захода людей, приход и уход по замерам,
+             темп в минуту, пики и рекорды. Экран откроется, как только данные наберутся.</p>
+          <ul class="locked-feats">
+            <li><i data-ico="timer"></i><span>Сессии: сколько длился заход и сколько людей прошло</span></li>
+            <li><i data-ico="gauge"></i><span>Темп прихода в минуту и оборот зрителей</span></li>
+            <li><i data-ico="flame"></i><span>Пики, средний онлайн и рекорды периода</span></li>
+          </ul>
+          <div class="locked-foot">
+            <button class="btn btn-primary" onclick="switchTab('tab-parser', document.querySelector('[data-tab=\'tab-parser\']'))">
+              <i data-ico="play"></i> К парсингу
+            </button>
+            <span class="muted">Пока доступна история парсингов</span>
+          </div>
+        </div>
+      </div>
+      <div id="stageLive">
       <div class="stage-hero">
         <div class="hero-glow"></div>
         <div class="hero-main">
@@ -2686,13 +2785,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           </ul>
         </div>
       </div>
+      </div>
     </section>
 
     <!-- ---------- История ---------- -->
     <section id="tab-history" class="tab-section">
+      <div class="page-head">
+        <div><h1><i data-ico="history"></i> История парсингов</h1>
+          <p>Каждый запуск: кто, когда, сколько на трибуне и что изменилось</p></div>
+      </div>
       <div class="black-card pad">
         <div class="head-row">
-          <h2><i data-ico="history"></i> История парсингов</h2>
+          <div class="card-label">Все запуски</div>
           <div class="row-actions" style="gap:8px">
             <button class="btn btn-outline" onclick="loadHistory()"><i data-ico="refresh"></i> Обновить</button>
             <button class="btn btn-outline" onclick="downloadHistoryCsv()"><i data-ico="download"></i> CSV</button>
@@ -2704,9 +2808,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     <!-- ---------- Пользователи (админ) ---------- -->
     <section id="tab-users" class="tab-section">
+      <div class="page-head">
+        <div><h1><i data-ico="users"></i> Пользователи</h1>
+          <p>Профили, IP, сессии, баны и лимиты — только для админа</p></div>
+      </div>
       <div class="black-card pad">
         <div class="head-row" style="align-items:flex-start">
-          <h2><i data-ico="users"></i> Пользователи</h2>
+          <div class="card-label">Список пользователей</div>
           <div class="head-tools">
             <input type="text" id="userSearch" class="input-field search-sm" placeholder="Поиск по логину или ID" oninput="renderUsers()">
             <div class="segmented" id="userFilterSeg">
@@ -2730,9 +2838,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     <!-- ---------- Токены (админ) ---------- -->
     <section id="tab-tokens" class="tab-section">
+      <div class="page-head">
+        <div><h1><i data-ico="key"></i> Токены и слоты</h1>
+          <p>Подключение аккаунтов Discord и проверка их состояния</p></div>
+      </div>
       <div class="grid-2">
         <div class="black-card pad">
-          <div class="head-row"><h2><i data-ico="key"></i> Добавить токен</h2></div>
+
           <form id="tokenForm">
             <div class="input-group">
               <label for="tokLabel">Метка (необязательно)</label>
@@ -2748,7 +2860,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <div class="black-card pad">
           <div class="head-row">
             <h2><i data-ico="server"></i> Слоты</h2>
-            <button onclick="verifyAllTokens()" class="btn btn-outline"><i data-ico="checkAll"></i> Проверить все</button>
+            <div class="head-right">
+              <span class="hs ok sm"><b id="tokCount">0 / 0</b><span>рабочих</span></span>
+              <button onclick="verifyAllTokens()" class="btn btn-outline"><i data-ico="checkAll"></i> Проверить все</button>
+            </div>
           </div>
           <div id="tokensList" class="list-box"></div>
         </div>
@@ -2757,6 +2872,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     <!-- ---------- Статистика (админ) ---------- -->
     <section id="tab-stats" class="tab-section">
+      <div class="page-head">
+        <div><h1><i data-ico="chart"></i> Статистика системы</h1>
+          <p>Пользователи, токены, парсинги и последние события</p></div>
+      </div>
       <div class="grid-3" style="margin-bottom:18px">
         <div class="black-card pad stat-card">
           <div class="label">Пользователей</div>
@@ -2807,11 +2926,119 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   </div>
 </div>
 
+<canvas id="fxLayer" aria-hidden="true"></canvas>
+<div id="scrollBar" aria-hidden="true"></div>
+
 <div id="toastWrap" class="toast-wrap"></div>
 
     <script>
     /* =========================================================================
-       PARSER — клиентская логика
+       PARSER — живой фон (частицы + параллакс) */
+(function () {
+    const cv = document.getElementById('fxLayer');
+    if (!cv) return;
+    const reduce = window.matchMedia('(prefers-reduced-motion: reduce)');
+    let ctx = null, W = 0, H = 0, parts = [], raf = 0, mx = 0, my = 0, tx = 0, ty = 0;
+
+    function lite() {
+        return reduce.matches || document.documentElement.dataset.fx === 'lite';
+    }
+
+    function resize() {
+        const dpr = Math.min(2, window.devicePixelRatio || 1);
+        W = cv.clientWidth || window.innerWidth;
+        H = cv.clientHeight || window.innerHeight;
+        cv.width = Math.floor(W * dpr); cv.height = Math.floor(H * dpr);
+        ctx = cv.getContext('2d');
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        const count = lite() ? 0 : Math.min(70, Math.round((W * H) / 26000));
+        parts = Array.from({ length: count }, () => ({
+            x: Math.random() * W, y: Math.random() * H,
+            r: 0.6 + Math.random() * 1.8,
+            vx: (Math.random() - 0.5) * 0.16,
+            vy: -0.06 - Math.random() * 0.22,
+            a: 0.12 + Math.random() * 0.35,
+            d: 0.2 + Math.random() * 0.8
+        }));
+    }
+
+    function tick() {
+        if (!ctx) return;
+        ctx.clearRect(0, 0, W, H);
+        mx += (tx - mx) * 0.04; my += (ty - my) * 0.04;
+        for (const p of parts) {
+            p.x += p.vx; p.y += p.vy;
+            if (p.y < -6) { p.y = H + 6; p.x = Math.random() * W; }
+            if (p.x < -6) p.x = W + 6; else if (p.x > W + 6) p.x = -6;
+            const px = p.x + mx * p.d * 14, py = p.y + my * p.d * 14;
+            const g = ctx.createRadialGradient(px, py, 0, px, py, p.r * 5);
+            g.addColorStop(0, 'rgba(150,170,255,' + p.a + ')');
+            g.addColorStop(1, 'rgba(150,170,255,0)');
+            ctx.fillStyle = g;
+            ctx.beginPath(); ctx.arc(px, py, p.r * 5, 0, 6.2832); ctx.fill();
+        }
+        raf = requestAnimationFrame(tick);
+    }
+
+    function start() {
+        cancelAnimationFrame(raf);
+        resize();
+        if (!lite() && parts.length) raf = requestAnimationFrame(tick);
+        else if (ctx) ctx.clearRect(0, 0, W, H);
+    }
+
+    window.addEventListener('resize', start, { passive: true });
+    window.addEventListener('pointermove', function (e) {
+        tx = (e.clientX / window.innerWidth - 0.5) * 2;
+        ty = (e.clientY / window.innerHeight - 0.5) * 2;
+    }, { passive: true });
+    if (reduce.addEventListener) reduce.addEventListener('change', start);
+    window.PFx = { start: start };
+    start();
+})();
+
+/* PARSER — прогресс прокрутки и «живая» шапка */
+(function () {
+    var bar = document.getElementById('scrollBar');
+    var top = document.querySelector('.topbar');
+    var nav = document.querySelector('.nav-tabs');
+    function navHint() {
+        if (!nav) return;
+        var max = nav.scrollWidth - nav.clientWidth;
+        nav.classList.toggle('can-scroll', max > 8);
+        nav.style.setProperty('--navP', max > 0 ? (nav.scrollLeft / max) : 0);
+        var act = nav.querySelector('.tab-btn.active');
+        if (act && max > 8 && !nav.dataset.touched) {
+            nav.scrollLeft = Math.max(0, act.offsetLeft - (nav.clientWidth - act.offsetWidth) / 2);
+            nav.dataset.touched = '1';
+            nav.style.setProperty('--navP', max > 0 ? (nav.scrollLeft / max) : 0);
+        }
+    }
+    if (nav) {
+        nav.addEventListener('pointerdown', function () { nav.dataset.touched = '1'; }, { passive: true });
+        nav.addEventListener('scroll', navHint, { passive: true });
+        window.addEventListener('resize', navHint);
+        setTimeout(navHint, 60);
+        nav.addEventListener('click', function (e) {
+            var b = e.target.closest ? e.target.closest('.tab-btn') : null;
+            if (b && nav.scrollWidth > nav.clientWidth) {
+                b.scrollIntoView({ inline: 'center', block: 'nearest', behavior: 'smooth' });
+            }
+        });
+    }
+    function onScroll() {
+        var h = document.documentElement.scrollHeight - window.innerHeight;
+        var p = h > 0 ? Math.min(1, window.scrollY / h) : 0;
+        if (bar) bar.style.transform = 'scaleX(' + p + ')';
+        var y = window.scrollY;
+        if (top) top.classList.toggle('is-scrolled', y > 8);
+        if (nav) nav.classList.toggle('is-stuck', y > 40);
+    }
+    window.addEventListener('scroll', onScroll, { passive: true });
+    onScroll();
+})();
+
+/* PARSER — клиентская логика
        ========================================================================= */
     let state = { current_user: null, slots: [], accounts: [], profiles: [], whitelist: [], blacklist: [] };
     let adminUsers = [];
@@ -2845,7 +3072,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const w = document.getElementById('toastWrap');
         const el = document.createElement('div');
         el.className = 'toast ' + type;
-        el.innerHTML = ico(type === 'err' ? 'alert' : 'check') + '<span>' + esc(msg) + '</span>';
+        const ic = type === 'err' ? 'alert' : (type === 'info' ? 'info' : 'check');
+        el.innerHTML = '<span class="toast-ico">' + ico(ic) + '</span><span class="toast-msg">' + esc(msg) + '</span><span class="toast-bar"></span>';
         w.appendChild(el);
         if (w.children.length > 3) w.firstElementChild.remove();
         setTimeout(() => {
@@ -3034,7 +3262,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (tabId === 'tab-stats') loadAdminStats();
         if (tabId === 'tab-users') loadAdminUsers();
         if (tabId === 'tab-me') loadMySessions();
-        if (tabId === 'tab-stage') loadStageStats();
+        if (tabId === 'tab-stage' && (state.current_user || {}).role === 'admin') loadStageStats();
         if (tabId === 'tab-history') loadHistory();
         window.scrollTo({ top: 0, behavior: 'smooth' });
     }
@@ -3047,6 +3275,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         document.getElementById('myAvatar').textContent = initials(u.username);
         document.getElementById('myName').textContent = u.username || '—';
         document.getElementById('myUid').textContent = u.account_id ? '#' + u.account_id : '';
+        const outEmpty = document.getElementById('outEmpty');
+        if (outEmpty) outEmpty.style.display = (document.getElementById('parseOut').value || '').trim() ? 'none' : 'grid';
+
         const badge = document.getElementById('userBadge');
         badge.textContent = u.role || 'user';
         badge.className = 'badge ' + (isAdmin ? 'b-admin' : 'b-role');
@@ -3055,7 +3286,23 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         document.getElementById('adminTokensTab').style.display = isAdmin ? 'inline-flex' : 'none';
         document.getElementById('adminStatsTab').style.display = isAdmin ? 'inline-flex' : 'none';
 
+        // статистика трибуны — пока только для админа, остальным заглушка «в разработке»
+        const stageBtn = document.getElementById('stageTabBtn');
+        if (stageBtn) {
+            stageBtn.querySelector('.count-soon').textContent = isAdmin ? 'beta' : 'в разработке';
+            stageBtn.classList.toggle('tab-soon', !isAdmin);
+        }
+        const locked = document.getElementById('stageLocked');
+        const live = document.getElementById('stageLive');
+        if (locked && live) {
+            locked.style.display = isAdmin ? 'none' : 'block';
+            live.style.display = isAdmin ? 'block' : 'none';
+        }
+
         document.getElementById('countProfiles').textContent = state.profiles.length;
+        const pc = document.getElementById('profCount'), pr = document.getElementById('profReady');
+        if (pc) pc.textContent = state.profiles.length;
+        if (pr) pr.textContent = state.profiles.length;
         document.getElementById('countTokens').textContent = state.accounts.length;
 
         const selSlot = document.getElementById('selectSlot');
@@ -3069,42 +3316,50 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             : '<option value="">— Профилей пока нет —</option>';
         updatePreview();
 
-        document.getElementById('profilesList').innerHTML = state.profiles.length
-            ? state.profiles.map(p => `
-                <div class="row-card">
-                    <div class="row-main">
-                        <div class="row-title">${esc(p.name)}</div>
-                        <div class="row-sub">stage ${esc(p.channel_id)} · role ${esc(p.role_id)}</div>
-                    </div>
-                    <div class="row-actions">
-                        <button class="btn btn-danger btn-icon" title="Удалить" onclick="delProfile('${esc(p.id)}')">${ico('trash')}</button>
-                    </div>
-                </div>`).join('')
-            : `<div class="empty">${ico('folder')}Профилей пока нет — создайте первый слева</div>`;
+        renderProfiles();
 
+        const wlc = document.getElementById('wlCount'), blc = document.getElementById('blCount');
+        if (wlc) wlc.textContent = state.whitelist.length;
+        if (blc) blc.textContent = state.blacklist.length;
+        const ws = document.getElementById('wlStat'), bs = document.getElementById('blStat');
+        if (ws) ws.textContent = state.whitelist.length;
+        if (bs) bs.textContent = state.blacklist.length;
         document.getElementById('wlChips').innerHTML = state.whitelist.length
-            ? state.whitelist.map(id => `<div class="chip wl"><span>${esc(id)}</span><button onclick="delListId('whitelist','${esc(id)}')" aria-label="Удалить">${ico('x')}</button></div>`).join('')
-            : '<div class="empty">Пусто</div>';
+            ? state.whitelist.map((id, i) => `<div class="chip wl" style="--i:${i}"><span>${esc(id)}</span><button onclick="delListId('whitelist','${esc(id)}')" aria-label="Удалить">${ico('x')}</button></div>`).join('')
+            : `<div class="chips-empty">${ico('userCheck')}<span>Белый список пуст</span></div>`;
         document.getElementById('blChips').innerHTML = state.blacklist.length
-            ? state.blacklist.map(id => `<div class="chip bl"><span>${esc(id)}</span><button onclick="delListId('blacklist','${esc(id)}')" aria-label="Удалить">${ico('x')}</button></div>`).join('')
-            : '<div class="empty">Пусто</div>';
+            ? state.blacklist.map((id, i) => `<div class="chip bl" style="--i:${i}"><span>${esc(id)}</span><button onclick="delListId('blacklist','${esc(id)}')" aria-label="Удалить">${ico('x')}</button></div>`).join('')
+            : `<div class="chips-empty">${ico('ban')}<span>Чёрный список пуст</span></div>`;
 
         if (isAdmin) {
-            document.getElementById('tokensList').innerHTML = state.accounts.length
-                ? state.accounts.map(acc => `
-                    <div class="row-card">
-                        <div class="row-main">
-                            <div class="row-title">Слот #${acc.slot_number} · ${esc(acc.label)}
-                                <span class="badge ${acc.status === 'valid' ? 'b-on' : 'b-off'}">${acc.status.toUpperCase()}</span>
+            const tokBox = document.getElementById('tokensList');
+            tokBox.className = 'pcard-grid';
+            tokBox.innerHTML = state.accounts.length
+                ? state.accounts.map((acc, i) => {
+                    const ok = acc.status === 'valid';
+                    return `<div class="pcard token ${ok ? 'is-ok' : 'is-bad'}" style="--i:${i}">
+                        <div class="tk-top">
+                            <div class="pcard-ico">${ico('key')}</div>
+                            <div class="tk-name">
+                                <b>Слот #${acc.slot_number ?? '—'}</b>
+                                <span>${esc(acc.label || 'без метки')}</span>
                             </div>
-                            <div class="row-sub">${esc(acc.username)} · ${esc(acc.masked_token)}</div>
+                            <span class="status-pill ${ok ? 'ok' : 'bad'}"><span class="sp-dot"></span>${ok ? 'работает' : 'не работает'}</span>
                         </div>
-                        <div class="row-actions">
-                            <button class="btn btn-outline btn-icon" title="Проверить" onclick="verifyOne('${esc(acc.id)}')">${ico('refresh')}</button>
-                            <button class="btn btn-danger btn-icon" title="Удалить" onclick="delToken('${esc(acc.id)}')">${ico('trash')}</button>
+                        <div class="tk-rows">
+                            <div class="tk-row"><span class="tk-k">аккаунт</span><span class="tk-v">${esc(acc.username || '—')}</span></div>
+                            <div class="tk-row"><span class="tk-k">токен</span><span class="tk-v mono">${esc(acc.masked_token || '—')}</span></div>
                         </div>
-                    </div>`).join('')
-                : `<div class="empty">${ico('key')}Токены не добавлены</div>`;
+                        <div class="tk-foot">
+                            <button class="btn btn-outline btn-xs" onclick="verifyOne('${esc(acc.id)}')">${ico('refresh')} Проверить</button>
+                            <button class="icon-act danger" title="Удалить" onclick="delToken('${esc(acc.id)}')">${ico('trash')}</button>
+                        </div>
+                    </div>`;
+                }).join('')
+                : `<div class="empty-state">${ico('key')}<b>Нет подключённых токенов</b><span>Добавьте токен в форме слева</span></div>`;
+            PIcons(tokBox);
+            const tkc = document.getElementById('tokCount');
+            if (tkc) tkc.textContent = state.accounts.filter(a => a.status === 'valid').length + ' / ' + state.accounts.length;
         }
 
         renderMe();
@@ -3123,6 +3378,19 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         document.getElementById('meIp').textContent = u.ip || '—';
         document.getElementById('meProfiles').textContent = state.profiles.length;
         document.getElementById('meParses').textContent = u.parses_count || 0;
+        const created = u.created_at ? new Date(String(u.created_at).replace(' ', 'T')) : null;
+        const okDate = created && !isNaN(created.getTime());
+        const days = okDate ? Math.max(0, Math.round((Date.now() - created.getTime()) / 86400000)) : 0;
+        if (okDate) countTo('meDays', days);
+        else {
+            const md = document.getElementById('meDays');
+            if (md) md.textContent = '—';
+            const lbl = md && md.nextElementSibling;
+            if (lbl) lbl.textContent = 'дата неизвестна';
+        }
+        const box = document.getElementById('mySessions');
+        if (box && box.querySelectorAll('.row-card').length) countTo('meSessCount', box.querySelectorAll('.row-card').length);
+        if (box && !box.querySelector('.row-card')) { const mc = document.getElementById('meSessCount'); if (mc) mc.textContent = '0'; }
     }
 
     function openProfile() { switchTab('tab-me', document.querySelector('[data-tab="tab-me"]')); }
@@ -3140,6 +3408,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                         </div>
                     </div>`).join('')
                 : '<div class="empty">Нет активных сессий</div>';
+            countTo('meSessCount', r.sessions.length);
         } catch (_) { box.innerHTML = '<div class="empty">Не удалось загрузить</div>'; }
     }
 
@@ -3209,7 +3478,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         document.getElementById('usersList').innerHTML = list.length
             ? list.map((u, i) => `
-                <div class="row-card clickable user-row ${u.banned ? 'is-banned' : ''}" style="animation:fadeUp .35s var(--spring) both;animation-delay:${Math.min(i * 30, 240)}ms" onclick="openUserCard('${esc(u.username)}')">
+                <div class="row-card clickable user-row ${u.banned ? 'banned' : ''}" style="animation:fadeUp .35s var(--spring) both;animation-delay:${Math.min(i * 30, 240)}ms" onclick="openUserCard('${esc(u.username)}')">
+                    <div class="u-av">${esc(initials(u.username))}</div>
                     <div class="row-main">
                         <div class="row-title user-name">${esc(u.username)}
                             <span class="badge ${u.role === 'admin' ? 'b-admin' : 'b-role'}">${esc(u.role)}</span>
@@ -3221,9 +3491,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                         <div class="row-sub">IP ${esc(u.last_ip || '—')} · вход ${fmtDate(u.last_login_at)} · парсингов ${u.parses_count}${u.last_parse_at ? ' · последний ' + fmtDate(u.last_parse_at) : ''}</div>
                         ${u.banned && u.ban_reason ? `<div class="row-sub" style="color:rgb(var(--bad-rgb))">Причина: ${esc(u.ban_reason)}</div>` : ''}
                     </div>
-                    <div class="row-actions">${ico('chevron')}</div>
+                    <div class="chev">${ico('chevron')}</div>
                 </div>`).join('')
             : `<div class="empty"><div class="empty-ico">${ico('users')}</div><h4>${userFilter === 'banned' ? 'Забаненных нет' : 'Пользователей нет'}</h4><p>Здесь появятся все, кто зарегистрировался в панели.</p></div>`;
+        PIcons(document.getElementById('usersList'));
     }
 
     function closeProfile() { document.getElementById('profileModal').style.display = 'none'; }
@@ -3491,7 +3762,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             ];
             document.getElementById('stageKpi').innerHTML = kpi.map((k, i) => `
                 <div class="kpi ${k.tone}" style="--i:${i}">
-                    <div class="kpi-top"><i data-ico="${k.ico}"></i><span>${k.label}</span></div>
+                    <div class="kpi-top"><span class="kpi-ico"><i data-ico="${k.ico}"></i></span><span>${k.label}</span></div>
                     <div class="kpi-value">${k.value}${k.unit ? `<em>${k.unit}</em>` : ''}</div>
                     <div class="kpi-sub">${k.sub}</div>
                 </div>`).join('');
@@ -3501,7 +3772,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             const ringAvg = st.avg_total || 0;
             const ringRate = Math.min(1, (st.avg_rate || 0) / Math.max(0.5, st.max_rate || 1));
             document.getElementById('heroRings').innerHTML = [
-                { label: 'заполненность', val: Math.round((live / ringMax) * 100), txt: Math.round((live / ringMax) * 100) + '%' },
+                { label: 'наполн.', val: Math.round((live / ringMax) * 100), txt: Math.round((live / ringMax) * 100) + '%' },
                 { label: 'средняя', val: Math.round((ringAvg / ringMax) * 100), txt: fmtNum(ringAvg) },
                 { label: 'темп', val: Math.round(ringRate * 100), txt: fmtNum(st.avg_rate) }
             ].map((r, i) => {
@@ -3552,7 +3823,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 ? sess.map((x, i) => `
                     <div class="session" style="--i:${i}">
                         <div class="session-bar">
-                            <div class="session-name">${esc(x.name || '—')}</div>
+                            <div class="session-name">${i === 0 ? '<span class="sp-dot live"></span>' : ''}${esc(x.name || '—')}</div>
                             <div class="session-dur">${x.duration_human}</div>
                         </div>
                         <div class="session-stats">
@@ -3697,15 +3968,19 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 const lp = h.left > 0 ? `<span class="badge-status banned">${ico('arrowDown')} −${h.left}</span>` : '';
                 const rate = (h.joined_per_minute !== null && h.joined_per_minute !== undefined)
                     ? `<span class="badge-status muted">${ico('gauge')} ${fmtNum(h.joined_per_minute)}/мин</span>` : '';
-                return `<div class="row-card" style="animation:fadeUp .35s var(--spring) both;animation-delay:${Math.min(i * 22, 260)}ms">
-                    <div class="row-main">
-                        <div class="row-title">${esc(h.profile_name || '—')}
-                            <span class="badge b-on">${h.total} на трибуне</span>
-                            <span class="badge b-role">${h.role} с ролью</span>
-                            ${jp}${lp}${rate}
-                        </div>
-                        <div class="row-sub">${esc(h.user)} · ${fmtDate(h.ts)} · WL ${h.whitelist} · руку подняли ${h.hands}${h.peak ? ' · пик ' + h.peak : ''}</div>
+                const fill = h.peak ? Math.min(100, Math.round((h.total / h.peak) * 100)) : 0;
+                const t = new Date(String(h.ts).replace(' ', 'T'));
+                const okT = !isNaN(t.getTime());
+                const hm = okT ? String(t.getHours()).padStart(2, '0') + ':' + String(t.getMinutes()).padStart(2, '0') : '—';
+                const dd = okT ? String(t.getDate()).padStart(2, '0') + '.' + String(t.getMonth() + 1).padStart(2, '0') : '';
+                return `<div class="hist-row" style="animation:fadeUp .35s var(--spring) both;animation-delay:${Math.min(i * 22, 260)}ms">
+                    <div class="hr-time"><b>${hm}</b><span>${dd}</span></div>
+                    <div class="hr-main">
+                        <div class="hr-top">${esc(h.profile_name || '—')}<span class="hr-total">${h.total}</span></div>
+                        <div class="hr-bar"><i style="width:${fill}%"></i></div>
+                        <div class="hr-meta">${esc(h.user)} · роль ${h.role} · WL ${h.whitelist} · руки ${h.hands}${h.peak ? ' · пик ' + h.peak : ''}</div>
                     </div>
+                    <div class="hr-delta">${jp}${lp}${rate}</div>
                 </div>`;
             }).join('') + (r.history.length > historyLimit
                 ? `<button class="btn btn-outline btn-block" style="margin-top:10px" onclick="historyLimit += 120; loadHistory()">Показать ещё</button>`
@@ -3751,6 +4026,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     function popNum(id, val) {
         const el = document.getElementById(id);
+        const grid = el.closest('.stats-4');
+        if (grid) grid.classList.add('has-data');
         el.textContent = val;
         el.classList.add('pop');
         setTimeout(() => el.classList.remove('pop'), 240);
@@ -3762,7 +4039,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (!account_id || !profile_id) { toast('Выберите слот и профиль', 'err'); return; }
         const btn = document.getElementById('runParseBtn');
         btn.disabled = true;
+        btn.classList.add('is-busy');
         btn.innerHTML = ico('refresh') + ' Парсинг…';
+        setParseStatus('busy', 'Идём на трибуну', 'Подключаемся к Discord и собираем участников…');
         try {
             const res = await api('/api/parse', { method: 'POST', body: JSON.stringify({ account_id, profile_id }) });
             const d = res.result;
@@ -3774,28 +4053,198 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             meta.style.display = 'block';
             meta.textContent = `Сервер: ${d.guild_name} · Трибуна: ${d.channel_name}`;
             document.getElementById('parseOut').value = d.formatted_text;
+            renderMembers(d);
+            countTo('hbCount', d.total_in_stage || 0);
+            const oe0 = document.getElementById('outEmpty');
+            if (oe0) oe0.style.display = 'none';
             const m = d.metrics || {};
             const parts = [];
             if (m.joined) parts.push(`+${m.joined} пришло`);
             if (m.left) parts.push(`−${m.left} ушло`);
             if (m.joined_per_minute) parts.push(`${m.joined_per_minute}/мин`);
             toast(parts.length ? 'Готово · ' + parts.join(' · ') : 'Готово');
+            setParseStatus('ok', 'Парсинг завершён', `${d.total_in_stage} на трибуне · ${d.count_role} с ролью · ${d.count_whitelist} в WL`);
             if (parts.length) {
                 const meta2 = document.getElementById('metaLine');
                 meta2.textContent += ` · ${parts.join(' · ')}`;
             }
         } catch (err) {
             toast(err.message, 'err');
+            setParseStatus('err', 'Парсинг не удался', err.message);
         } finally {
             btn.disabled = false;
+            btn.classList.remove('is-busy');
             btn.innerHTML = ico('radar') + ' Запустить парсинг';
+            const oe = document.getElementById('outEmpty');
+            if (oe) oe.style.display = (document.getElementById('parseOut').value || '').trim() ? 'none' : 'grid';
         }
+    }
+
+    function renderMembers(d) {
+        const board = document.getElementById('memberBoard');
+        if (!board) return;
+        const text = d.formatted_text || '';
+        const block = (title) => {
+            const i = text.indexOf(title);
+            if (i < 0) return [];
+            const rest = text.slice(i + title.length);
+            const stop = rest.search(/\n\n/);
+            const body = stop < 0 ? rest : rest.slice(0, stop);
+            return body.split('\n').map(x => x.trim()).filter(x => x && !x.startsWith('—'));
+        };
+        const withRole = block('С ролью');
+        const wl = block('White List');
+        const hands = block('С поднятой рукой');
+        const all = Array.from(new Set([].concat(withRole, wl, hands)));
+        if (!all.length) { board.innerHTML = ''; return; }
+        const total = Math.max(1, d.total_in_stage || all.length);
+        board.innerHTML = `
+            <div class="mb-head">
+                <div class="mb-title">${ico('users')} Участники <span class="mb-count">${all.length}</span></div>
+                <div class="mb-legend">
+                    <span class="lgd role">с ролью ${withRole.length}</span>
+                    <span class="lgd wl">WL ${wl.length}</span>
+                    <span class="lgd hand">рука ${hands.length}</span>
+                </div>
+            </div>
+            <div class="mb-list">${all.slice(0, 120).map((line, i) => {
+                const id = (line.match(/\d{15,}/) || [''])[0];
+                const name = line.replace(/\(?\d{15,}\)?/, '').replace(/[—–-]\s*$/, '').trim() || ('ID ' + id);
+                const tags = [];
+                if (withRole.some(x => x.includes(id) || x === line)) tags.push('<span class="mtag role">роль</span>');
+                if (wl.some(x => x.includes(id) || x === line)) tags.push('<span class="mtag wl">WL</span>');
+                if (hands.some(x => x.includes(id) || x === line)) tags.push('<span class="mtag hand">рука</span>');
+                return `<div class="mchip" style="--i:${i}" title="${esc(line)}">
+                    <span class="mav">${esc((name[0] || '?').toUpperCase())}</span>
+                    <span class="mname">${esc(name.slice(0, 26))}</span>
+                    ${tags.join('')}
+                </div>`;
+            }).join('')}</div>
+            <div class="mb-foot">показано ${Math.min(120, all.length)} из ${total} на трибуне</div>`;
+        PIcons(board);
+    }
+
+    function renderMembers(d) {
+        const board = document.getElementById('memberBoard');
+        if (!board) return;
+        const text = d.formatted_text || '';
+        const block = (title) => {
+            const i = text.indexOf(title);
+            if (i < 0) return [];
+            const rest = text.slice(i + title.length);
+            const stop = rest.search(/\n\s*\n/);
+            const body = stop < 0 ? rest : rest.slice(0, stop);
+            return body.split('\n').map(x => x.trim()).filter(x => x && x.charAt(0) !== '—');
+        };
+        const withRole = block('С ролью');
+        const wl = block('White List');
+        const hands = block('С поднятой рукой');
+        const all = Array.from(new Set([].concat(withRole, wl, hands)));
+        if (!all.length) { board.innerHTML = ''; return; }
+        const total = Math.max(1, d.total_in_stage || all.length);
+        const has = (arr, line, id) => arr.some(x => (id && x.indexOf(id) >= 0) || x === line);
+        board.innerHTML =
+            '<div class="mb-head"><div class="mb-title">' + ico('users') + ' Участники <span class="mb-count">' + all.length + '</span></div>' +
+            '<div class="mb-legend"><span class="lgd role">с ролью ' + withRole.length + '</span>' +
+            '<span class="lgd wl">WL ' + wl.length + '</span>' +
+            '<span class="lgd hand">рука ' + hands.length + '</span></div></div>' +
+            '<div class="mb-list">' + all.slice(0, 120).map((line, i) => {
+                const m = line.match(/\d{15,}/);
+                const id = m ? m[0] : '';
+                let name = line.replace(/\(?\d{15,}\)?/, '').replace(/[—–-]\s*$/, '').trim();
+                if (!name) name = 'ID ' + id;
+                const tags = [];
+                if (has(withRole, line, id)) tags.push('<span class="mtag role">роль</span>');
+                if (has(wl, line, id)) tags.push('<span class="mtag wl">WL</span>');
+                if (has(hands, line, id)) tags.push('<span class="mtag hand">рука</span>');
+                return '<div class="mchip" style="--i:' + i + '" title="' + esc(line) + '">' +
+                    '<span class="mav">' + esc((name.charAt(0) || '?').toUpperCase()) + '</span>' +
+                    '<span class="mname">' + esc(name.slice(0, 26)) + '</span>' + tags.join('') + '</div>';
+            }).join('') + '</div>' +
+            '<div class="mb-foot">показано ' + Math.min(120, all.length) + ' из ' + total + ' на трибуне</div>';
+        PIcons(board);
+    }
+
+    let profView = localStorage.getItem('profView') || 'grid';
+    let profQuery = '';
+
+    function setProfView(v) {
+        profView = v;
+        try { localStorage.setItem('profView', v); } catch (e) {}
+        document.querySelectorAll('.vs-btn').forEach(b => b.classList.toggle('is-on', b.dataset.view === v));
+        const list = document.getElementById('profilesList');
+        if (list) list.className = v === 'grid' ? 'pcard-grid' : 'pcard-grid as-list';
+        renderProfiles();
+    }
+
+    function filterProfiles() {
+        const el = document.getElementById('profSearch');
+        profQuery = (el ? el.value : '').trim().toLowerCase();
+        renderProfiles();
+    }
+
+    function renderProfiles() {
+        const box = document.getElementById('profilesList');
+        if (!box) return;
+        box.className = profView === 'grid' ? 'pcard-grid' : 'pcard-grid as-list';
+        document.querySelectorAll('.vs-btn').forEach(b => b.classList.toggle('is-on', b.dataset.view === profView));
+        const all = state.profiles || [];
+        const list = profQuery
+            ? all.filter(p => (p.name || '').toLowerCase().includes(profQuery) ||
+                              String(p.channel_id).includes(profQuery) ||
+                              String(p.role_id).includes(profQuery))
+            : all;
+        if (!all.length) {
+            box.innerHTML = `<div class="empty-state">${ico('folder')}<b>Пока ни одного профиля</b><span>Заполните форму слева — трибуна появится здесь</span></div>`;
+            return;
+        }
+        if (!list.length) {
+            box.innerHTML = `<div class="empty-state">${ico('search')}<b>Ничего не нашлось</b><span>Попробуйте другое название или ID</span></div>`;
+            return;
+        }
+        box.innerHTML = list.map((p, i) => `
+            <div class="pcard prof" style="--i:${i}">
+                <div class="pcard-ico">${ico('radar')}</div>
+                <div class="pcard-main">
+                    <div class="pcard-name">${esc(p.name)}</div>
+                </div>
+                <div class="pcard-acts">
+                    <button class="icon-act" title="Копировать ID" onclick="copyText('${esc(p.channel_id)}')">${ico('copy')}</button>
+                    <button class="icon-act danger" title="Удалить" onclick="delProfile('${esc(p.id)}')">${ico('trash')}</button>
+                </div>
+                <div class="pcard-ids">
+                    <span class="pid"><b>stage</b>${esc(p.channel_id)}</span>
+                    <span class="pid"><b>role</b>${esc(p.role_id)}</span>
+                </div>
+            </div>`).join('');
+        PIcons(box);
+    }
+
+    function setParseStatus(kind, title, sub) {
+        const box = document.getElementById('parseStatus');
+        if (!box) return;
+        box.dataset.kind = kind;
+        document.getElementById('psTitle').textContent = title;
+        document.getElementById('psSub').textContent = sub || '';
+    }
+
+    function toggleRaw() {
+        const ta = document.getElementById('parseOut');
+        const btn = document.getElementById('rawBtn');
+        if (!ta) return;
+        const on = ta.classList.toggle('is-open');
+        if (btn) btn.classList.toggle('is-on', on);
+        if (on) ta.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
     }
 
     function copyOut() {
         const v = document.getElementById('parseOut').value;
         if (!v) return;
         navigator.clipboard.writeText(v).then(() => toast('Скопировано'));
+    }
+    function copyText(v) {
+        if (!v) return;
+        navigator.clipboard.writeText(v).then(() => toast('ID скопирован'));
     }
     function saveTxt() {
         const v = document.getElementById('parseOut').value;
