@@ -15,6 +15,11 @@
         { id: 'emerald',  name: 'Emerald',  css: 'linear-gradient(135deg,#059669,#84cc16)' },
         { id: 'amber',    name: 'Amber',    css: 'linear-gradient(135deg,#d97706,#ea580c)' },
         { id: 'rose',     name: 'Rose',     css: 'linear-gradient(135deg,#e11d48,#a855f7)' },
+        { id: 'violet',   name: 'Violet',   css: 'linear-gradient(135deg,#8b5cf6,#ec4899)' },
+        { id: 'mint',     name: 'Mint',     css: 'linear-gradient(135deg,#10b981,#38bdf8)' },
+        { id: 'sunset',   name: 'Sunset',   css: 'linear-gradient(135deg,#fb7185,#fbbf24)' },
+        { id: 'ice',      name: 'Ice',      css: 'linear-gradient(135deg,#38bdf8,#818cf8)' },
+        { id: 'toxic',    name: 'Toxic',    css: 'linear-gradient(135deg,#a3e635,#22d3ee)' },
         { id: 'graphite', name: 'Graphite', css: 'linear-gradient(135deg,#94a3b8,#cbd5e1)' },
         { id: 'light',    name: 'Light',    css: 'linear-gradient(135deg,#f8fafc,#cbd5e1)' }
     ];
@@ -323,6 +328,9 @@
             panel.classList.toggle('open', open);
         }
         fab.addEventListener('click', function () { toggle(); });
+        /* доступ снаружи: своя кнопка в интерфейсе */
+        window.PT = { open: function () { toggle(true); }, close: function () { toggle(false); }, toggle: toggle };
+        if (window.PT_OPEN_ON_START) toggle(true);
         closeBtn.addEventListener('click', function () { toggle(false); });
         document.addEventListener('keydown', function (e) { if (e.key === 'Escape') toggle(false); });
         document.addEventListener('mousedown', function (e) {
