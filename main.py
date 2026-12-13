@@ -56,7 +56,8 @@ from typing import Any, Deque, Dict, List, Optional, Tuple
 import aiohttp
 import websockets
 from fastapi import Cookie, Depends, FastAPI, HTTPException, Request, Response, status
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
 # ==============================================================================
@@ -113,6 +114,14 @@ MAX_AUTH_ATTEMPTS = 8
 AUTH_WINDOW = 300
 MAX_REGISTRATIONS_PER_DAY = 5
 API_LIMIT_PER_MINUTE = 90
+# Сколько парсингов может идти одновременно и сколько ждём Discord
+PARSE_SEMAPHORE = asyncio.Semaphore(4)
+PARSE_TIMEOUT_SECONDS = 45
+# Живой мониторинг трибуны (только админ)
+WATCH_INTERVAL_SECONDS = 8
+WATCH_IDLE_SECONDS = 180
+WATCH_MAX_SECONDS = 3600
+WATCHES: Dict[str, Dict[str, Any]] = {}
 SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
@@ -557,6 +566,12 @@ class ParseRequest(BaseModel):
     profile_id: str
 
 
+class WatchStartRequest(BaseModel):
+    account_id: str
+    profile_id: str
+    interval: Optional[int] = None
+
+
 class AdminUserUpdateRequest(BaseModel):
     account_id: Optional[str] = None
     role: Optional[str] = None
@@ -571,6 +586,40 @@ class AdminUserUpdateRequest(BaseModel):
 # АВТОРИЗАЦИЯ И ПРОВЕРКА ПРАВ
 # ==============================================================================
 
+def _restore_session_from_storage(token: str, request: Request) -> bool:
+    """Поднять сессию из хранилища по cookie после перезапуска процесса."""
+    try:
+        data = init_storage()
+    except Exception:
+        return False
+    ip = get_client_ip(request)
+    ua = request.headers.get("user-agent", "")
+    now = time.time()
+
+    def _attach(username: str, role: str) -> bool:
+        ACTIVE_SESSIONS[token] = {
+            "username": username,
+            "role": role,
+            "ip": ip,
+            "ua": ua[:180],
+            "created": now,
+            "last_seen": now,
+            "exp": now + SESSION_TTL_SECONDS,
+            "token": token,
+        }
+        return True
+
+    if data.get("admin_session") and hmac.compare_digest(str(data["admin_session"]), token):
+        return _attach(ADMIN_USERNAME, "admin")
+    for u in data.get("users", []):
+        stored = u.get("session_token")
+        if stored and hmac.compare_digest(str(stored), token):
+            if u.get("banned"):
+                return False
+            return _attach(u["username"], u.get("role", "user"))
+    return False
+
+
 def verify_session(
     request: Request,
     session_token: Optional[str] = Cookie(default=None, alias=SESSION_COOKIE_NAME)
@@ -582,10 +631,14 @@ def verify_session(
             detail="Сессия не найдена (cookie не сохранился) — войдите снова"
         )
     if session_token not in ACTIVE_SESSIONS:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Сессия не найдена — сервер перезапускался или cookie не тот, войдите снова"
-        )
+        # Сервер перезапустился (или это другой воркер) — восстанавливаем сессию
+        # по сохранённому токену, чтобы пользователя не выкидывало на вход.
+        restored = _restore_session_from_storage(session_token, request)
+        if not restored:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Сессия истекла, войдите снова"
+            )
     sess = ACTIVE_SESSIONS[session_token]
     if sess["exp"] < time.time():
         del ACTIVE_SESSIONS[session_token]
@@ -785,7 +838,8 @@ async def parse_stage_channel(
     voice_states_map: Dict[str, Dict[str, Any]] = {}
     members_map: Dict[str, Dict[str, Any]] = {}
  
-    async with aiohttp.ClientSession() as session:
+    conn = aiohttp.TCPConnector(limit=16, ttl_dns_cache=300)
+    async with aiohttp.ClientSession(connector=conn) as session:
         async with session.get(f"{DISCORD_API_BASE}/channels/{stage_channel_id}", headers=headers, timeout=12) as resp:
             if resp.status == 401:
                 raise ValueError("Токен слота недействителен или устарел (401).")
@@ -957,22 +1011,22 @@ async def parse_stage_channel(
                         pass
  
             try:
-                while time.time() - start_ts < 22:
+                while time.time() - start_ts < 14:
                     now = time.time()
-                    if not sub_sent and (now - start_ts >= 0.8):
+                    if not sub_sent and (now - start_ts >= 0.35):
                         await send_subscriptions()
  
                     try:
                         raw_msg = await asyncio.wait_for(ws.recv(), timeout=1.0)
                     except asyncio.TimeoutError:
                         await request_missing_members()
-                        if sub_sent_at and (now - sub_sent_at >= 6.5):
+                        if sub_sent_at and (now - sub_sent_at >= 3.2):
                             recent_activity = (last_voice_update_at > 0 and (now - last_voice_update_at) < 1.8)
                             all_members_ready = all(
                                 (uid in members_map and "roles" in members_map[uid])
                                 for uid in voice_states_map
                             )
-                            if not recent_activity and (not voice_states_map or all_members_ready or (now - sub_sent_at >= 11.5)):
+                            if not recent_activity and (not voice_states_map or all_members_ready or (now - sub_sent_at >= 6.0)):
                                 break
                         continue
  
@@ -1046,13 +1100,13 @@ async def parse_stage_channel(
                             if topic_str and f"({topic_str})" not in channel_name:
                                 channel_name = f"{channel_name} ({topic_str})"
  
-                    if sub_sent_at and (time.time() - sub_sent_at >= 6.5):
+                    if sub_sent_at and (time.time() - sub_sent_at >= 3.2):
                         recent_activity = (last_voice_update_at > 0 and (time.time() - last_voice_update_at) < 1.8)
                         all_members_ready = all(
                             (uid in members_map and "roles" in members_map[uid])
                             for uid in voice_states_map
                         )
-                        if not recent_activity and (not voice_states_map or all_members_ready or (time.time() - sub_sent_at >= 11.5)):
+                        if not recent_activity and (not voice_states_map or all_members_ready or (time.time() - sub_sent_at >= 6.0)):
                             break
             finally:
                 if sub_sent:
@@ -1312,24 +1366,10 @@ async def api_restore_session(
     if not session_token:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Нет cookie сессии")
 
-    data = init_storage()
-    user = find_user(data, ADMIN_USERNAME)  # админ в файле не хранится
-    for u in data.get("users", []):
-        if u.get("session_token") and hmac.compare_digest(str(u["session_token"]), session_token):
-            user = u
-            break
-    else:
-        if session_token == (data.get("admin_session") or ""):
-            _issue_session(response, username=ADMIN_USERNAME, role="admin", ip=ip, ua=ua,
-                           secure_cookie=is_https(request))
-            return {"status": "ok", "username": ADMIN_USERNAME, "role": "admin"}
+    if not _restore_session_from_storage(session_token, request):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Сессия недействительна")
-
-    if not user:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Пользователь не найден")
-    _issue_session(response, username=user["username"], role=user.get("role", "user"), ip=ip, ua=ua,
-                   secure_cookie=is_https(request))
-    return {"status": "ok", "username": user["username"], "role": user.get("role", "user")}
+    sess = ACTIVE_SESSIONS[session_token]
+    return {"status": "ok", "username": sess["username"], "role": sess.get("role", "user")}
 
 
 @app.post("/api/logout")
@@ -1795,7 +1835,8 @@ async def api_remove_from_list(list_type: str, user_id: str, _: Dict[str, Any] =
 
 
 @app.post("/api/parse")
-async def api_run_parse(payload: ParseRequest, sess: Dict[str, Any] = Depends(verify_session)):
+async def api_run_parse(payload: ParseRequest, request: Request,
+                        sess: Dict[str, Any] = Depends(verify_session)):
     data = init_storage()
     # лимиты и бан проверяем ДО поиска слота, чтобы не раскрывать лишнего
     if sess.get("role") != "admin":
@@ -1820,14 +1861,21 @@ async def api_run_parse(payload: ParseRequest, sess: Dict[str, Any] = Depends(ve
     if not profile:
         raise HTTPException(status_code=404, detail="Профиль не найден в вашем списке.")
 
-    try:
-        result = await parse_stage_channel(
-            token=account["token"],
-            stage_channel_id=profile["channel_id"],
-            target_role_id=profile["role_id"],
-            whitelist=data["whitelist"],
-            blacklist=data["blacklist"]
-        )
+    async with PARSE_SEMAPHORE:
+        try:
+            result = await asyncio.wait_for(
+                parse_stage_channel(
+                    token=account["token"],
+                    stage_channel_id=profile["channel_id"],
+                    target_role_id=profile["role_id"],
+                    whitelist=data["whitelist"],
+                    blacklist=data["blacklist"],
+                ),
+                timeout=PARSE_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            raise HTTPException(status_code=504, detail="Discord не ответил вовремя — попробуйте ещё раз.")
+
         now_ts = int(time.time())
         data["parses_total"] = int(data.get("parses_total", 0)) + 1
         user = find_user(data, sess["username"])
@@ -1844,6 +1892,7 @@ async def api_run_parse(payload: ParseRequest, sess: Dict[str, Any] = Depends(ve
             "hands": int(result.get("count_hand_raised", 0) or result.get("count_hands", 0) or 0),
             "members": member_ids,
             "name": profile.get("name", ""),
+            "names": _collect_names(result, member_ids),
         }
         prev = _push_stage_snapshot(data, profile["id"], snap)
         metrics = _stage_metrics(profile["id"], prev, snap)
@@ -1866,15 +1915,37 @@ async def api_run_parse(payload: ParseRequest, sess: Dict[str, Any] = Depends(ve
         result["metrics"] = metrics
         push_activity(data, "parse", f"{sess['username']} распарсил «{profile['name']}» "
                                      f"({result.get('total_in_stage', 0)} на трибуне)")
-        save_storage(data)
-        return {"status": "ok", "result": result}
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Ошибка парсинга: {str(e)}")
+        # сессию фиксируем в хранилище при каждом парсинге — перезапуск сервера её не убьёт
+        if sess.get("role") == "admin":
+            data["admin_session"] = sess.get("token", "")
+        else:
+            user = find_user(data, sess["username"])
+            if user:
+                user["session_token"] = sess.get("token", "")
+        await run_in_threadpool(save_storage, data)
+        # продлеваем cookie, чтобы долгий парсинг не «съел» сессию
+        response = JSONResponse({"status": "ok", "result": result})
+        response.set_cookie(
+            key=SESSION_COOKIE_NAME, value=sess.get("token", ""),
+            httponly=True, samesite="lax", secure=is_https(request),
+            max_age=SESSION_TTL_SECONDS, path="/",
+        )
+        return response
 
 
-
+def _collect_names(result: Dict[str, Any], ids: List[str]) -> Dict[str, str]:
+    """ID → имя из ответа парсера (по строке «ник — <@id>»)."""
+    names: Dict[str, str] = {}
+    text = str(result.get("formatted_text") or "")
+    for line in text.splitlines():
+        if "<@" not in line or "—" not in line:
+            continue
+        nick, _, mention = line.partition("—")
+        uid = mention.replace("<@", "").replace(">", "").replace("!", "").strip()
+        nick = nick.strip()
+        if uid and nick and uid in set(ids):
+            names[uid] = nick
+    return names
 
 
 def _member_ids(raw: Any) -> List[str]:
@@ -2057,6 +2128,211 @@ def _push_history(data: Dict[str, Any], entry: Dict[str, Any]) -> None:
     hist.append(entry)
     if len(hist) > HISTORY_LIMIT:
         del hist[: len(hist) - HISTORY_LIMIT]
+
+
+# ==============================================================================
+# ЖИВОЙ МОНИТОРИНГ ТРИБУНЫ (только админ)
+# ==============================================================================
+
+def _watch_names(data: Dict[str, Any], ids: List[str]) -> Dict[str, str]:
+    """ID → человекочитаемое имя (из последнего снимка трибуны или профиля)."""
+    ids_set = set(ids)
+    names: Dict[str, str] = {}
+    stages = data.get("stage_history", {}) or {}
+    for snaps in stages.values():
+        for snap in reversed(snaps or []):
+            for uid, label in (snap.get("names") or {}).items():
+                if uid in ids_set and uid not in names:
+                    names[uid] = str(label)
+    for uid in ids_set:
+        names.setdefault(uid, f"User_{uid[-4:]}")
+    return names
+
+
+def _watch_public(w: Dict[str, Any]) -> Dict[str, Any]:
+    now = time.time()
+    events = list(w.get("events", []))[-40:]
+    return {
+        "id": w["id"],
+        "running": bool(w.get("running")),
+        "profile_id": w.get("profile_id"),
+        "profile_name": w.get("profile_name", ""),
+        "interval": w.get("interval", WATCH_INTERVAL_SECONDS),
+        "started_at": int(w.get("started_at", now)),
+        "elapsed": int(now - float(w.get("started_at", now))),
+        "ticks": w.get("ticks", 0),
+        "online": w.get("online", 0),
+        "peak": w.get("peak", 0),
+        "joined_total": w.get("joined_total", 0),
+        "left_total": w.get("left_total", 0),
+        "last_error": w.get("last_error"),
+        "series": list(w.get("series", []))[-60:],
+        "events": list(reversed(events)),
+        "on_stage": list(w.get("on_stage", [])),
+        "names": dict(w.get("names", {})),
+        "report": w.get("report") or {},
+    }
+
+
+async def _watch_loop(watch_id: str) -> None:
+    """Раз в N секунд снимает замер трибуны и копит отчёт."""
+    w = WATCHES.get(watch_id)
+    if not w:
+        return
+    while w.get("running"):
+        started = time.time()
+        try:
+            data = init_storage()
+            account = next((a for a in data.get("accounts", []) if a["id"] == w["account_id"]), None)
+            profile = next((p for p in get_user_profiles(data, w["owner"]) if p["id"] == w["profile_id"]), None)
+            if not account or not profile:
+                w["last_error"] = "Слот или профиль удалён — мониторинг остановлен."
+                w["running"] = False
+                break
+            result = await asyncio.wait_for(
+                parse_stage_channel(
+                    token=account["token"],
+                    stage_channel_id=profile["channel_id"],
+                    target_role_id=profile["role_id"],
+                    whitelist=data.get("whitelist", []),
+                    blacklist=data.get("blacklist", []),
+                ),
+                timeout=PARSE_TIMEOUT_SECONDS,
+            )
+            ids = _member_ids(result.get("members"))
+            cur = set(ids)
+            prev = set(w.get("last_ids", []))
+            now_ts = int(time.time())
+
+            joined = sorted(cur - prev) if w.get("ticks") else []
+            left = sorted(prev - cur) if w.get("ticks") else []
+
+            # имена: из разбора трибуны + из истории
+            names = dict(w.get("names", {}))
+            for uid in ids:
+                if uid not in names:
+                    names[uid] = f"User_{uid[-4:]}"
+            w["names"] = names
+
+            for uid in joined:
+                w.setdefault("events", []).append(
+                    {"ts": now_ts, "kind": "join", "uid": uid, "name": names.get(uid, uid)})
+            for uid in left:
+                w.setdefault("events", []).append(
+                    {"ts": now_ts, "kind": "leave", "uid": uid, "name": names.get(uid, uid)})
+            if len(w.get("events", [])) > 400:
+                del w["events"][: len(w["events"]) - 400]
+
+            w["ticks"] = int(w.get("ticks", 0)) + 1
+            w["joined_total"] = int(w.get("joined_total", 0)) + len(joined)
+            w["left_total"] = int(w.get("left_total", 0)) + len(left)
+            w["online"] = len(cur)
+            w["peak"] = max(int(w.get("peak", 0)), len(cur))
+            w["last_ids"] = ids
+            w["on_stage"] = ids
+            w["last_error"] = None
+            w["fail_streak"] = 0
+            w["last_tick"] = now_ts
+            w.setdefault("series", []).append({"ts": now_ts, "n": len(cur)})
+            if len(w.get("series", [])) > 120:
+                del w["series"][: len(w["series"]) - 120]
+            w["report"] = {
+                "joined": len(joined),
+                "left": len(left),
+                "joined_names": [names.get(u, u) for u in joined[:20]],
+                "left_names": [names.get(u, u) for u in left[:20]],
+                "minutes_since": round((now_ts - int(w.get("last_tick") or now_ts)) / 60.0, 2),
+            }
+            if joined or left:
+                msg = []
+                if joined:
+                    msg.append(f"+{len(joined)} пришло")
+                if left:
+                    msg.append(f"−{len(left)} ушло")
+                push_activity(data, "watch", f"{w.get('profile_name', 'трибуна')}: {', '.join(msg)}")
+                save_storage(data)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            w["last_error"] = str(e)[:200]
+            w["ticks"] = int(w.get("ticks", 0)) + 1
+            w["fail_streak"] = int(w.get("fail_streak", 0)) + 1
+            if w["fail_streak"] >= 4:
+                w["running"] = False
+                break
+
+        # пауза до следующего замера, но не дольше лимита
+        elapsed = time.time() - started
+        wait = max(1.0, float(w.get("interval", WATCH_INTERVAL_SECONDS)) - elapsed)
+        await asyncio.sleep(wait)
+        if time.time() - float(w.get("started_at", time.time())) > WATCH_MAX_SECONDS:
+            w["running"] = False
+            break
+
+    w["running"] = False
+
+
+@app.post("/api/watch/start")
+async def api_watch_start(payload: WatchStartRequest,
+                          sess: Dict[str, Any] = Depends(require_admin)):
+    data = init_storage()
+    account = next((a for a in data.get("accounts", []) if a["id"] == payload.account_id), None)
+    if not account:
+        raise HTTPException(status_code=404, detail="Выбранный слот не найден.")
+    profile = next((p for p in get_user_profiles(data, sess["username"]) if p["id"] == payload.profile_id), None)
+    if not profile:
+        raise HTTPException(status_code=404, detail="Профиль не найден.")
+
+    interval = max(4, min(120, int(payload.interval or WATCH_INTERVAL_SECONDS)))
+    # старые мониторинги этого профиля останавливаем
+    for wid, old in list(WATCHES.items()):
+        if old.get("profile_id") == payload.profile_id and old.get("running"):
+            old["running"] = False
+    # чистим завершённые, чтобы словарь не рос
+    for wid, old in list(WATCHES.items()):
+        if not old.get("running") and time.time() - float(old.get("started_at", 0)) > 3600:
+            WATCHES.pop(wid, None)
+
+    watch_id = secrets.token_urlsafe(8)
+    WATCHES[watch_id] = {
+        "id": watch_id,
+        "owner": sess["username"],
+        "account_id": payload.account_id,
+        "profile_id": payload.profile_id,
+        "profile_name": profile.get("name", "трибуна"),
+        "interval": interval,
+        "started_at": time.time(),
+        "running": True,
+        "ticks": 0,
+        "online": 0,
+        "peak": 0,
+        "joined_total": 0,
+        "left_total": 0,
+        "series": [],
+        "events": [],
+        "last_ids": [],
+        "names": {},
+        "last_error": None,
+    }
+    asyncio.create_task(_watch_loop(watch_id))
+    return {"status": "ok", "watch": _watch_public(WATCHES[watch_id])}
+
+
+@app.get("/api/watch/{watch_id}")
+async def api_watch_get(watch_id: str, sess: Dict[str, Any] = Depends(require_admin)):
+    w = WATCHES.get(watch_id)
+    if not w:
+        raise HTTPException(status_code=404, detail="Мониторинг не найден или уже остановлен.")
+    return {"status": "ok", "watch": _watch_public(w)}
+
+
+@app.post("/api/watch/{watch_id}/stop")
+async def api_watch_stop(watch_id: str, sess: Dict[str, Any] = Depends(require_admin)):
+    w = WATCHES.get(watch_id)
+    if not w:
+        raise HTTPException(status_code=404, detail="Мониторинг уже остановлен.")
+    w["running"] = False
+    return {"status": "ok", "watch": _watch_public(w)}
 
 
 def _push_stage_snapshot(data: Dict[str, Any], profile_id: str, snap: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -2332,8 +2608,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <p>Парсинг голосовых трибун, роли, White&nbsp;/&nbsp;Black&nbsp;List и личные профили — без лишних движений.</p>
       <ul class="auth-feats">
         <li><i data-ico="shield"></i><span>Пароли хранятся только в виде PBKDF2-хэша</span></li>
-        <li><i data-ico="fingerprint"></i><span>Свой ID для каждого аккаунта</span></li>
-        <li><i data-ico="zap"></i><span>Парсинг трибуны за один клик</span></li>
+        <li><i data-ico="id"></i><span>Свой ID для каждого аккаунта</span></li>
+        <li><i data-ico="bolt2"></i><span>Парсинг трибуны за один клик</span></li>
       </ul>
       <div class="foot">© Parser · доступ только по логину</div>
     </aside>
@@ -2344,7 +2620,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <i data-ico="login"></i> Вход
         </button>
         <button type="button" id="modeRegisterBtn" class="auth-mode-btn" onclick="setAuthMode('register')">
-          <i data-ico="userCheck"></i> Регистрация
+          <i data-ico="userPlus"></i> Регистрация
         </button>
       </div>
 
@@ -2391,7 +2667,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
         <p class="field-hint">Ваш личный ID будет выдан автоматически после регистрации.</p>
         <button type="submit" id="regBtn" class="btn btn-emerald btn-lg btn-block">
-          <i data-ico="userCheck"></i> Зарегистрироваться
+          <i data-ico="userPlus"></i> Зарегистрироваться
         </button>
       </form>
     </div>
@@ -2424,33 +2700,33 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </div>
   </header>
 
-  <nav class="nav-tabs">
-    <button class="tab-btn active" data-tab="tab-parser" onclick="switchTab('tab-parser', this)">
-      <i data-ico="play"></i> Парсинг
+  <nav class="nav-tabs" id="mainNav" aria-label="Разделы панели">
+    <button class="tab-btn active" data-tab="tab-parser" onclick="switchTab('tab-parser', this)" title="Парсинг трибуны">
+      <i data-ico="play"></i> <span class="tab-txt">Парсинг</span>
     </button>
-    <button class="tab-btn" data-tab="tab-profiles" onclick="switchTab('tab-profiles', this)">
-      <i data-ico="sliders"></i> Профили <span class="count" id="countProfiles">0</span>
+    <button class="tab-btn" data-tab="tab-profiles" onclick="switchTab('tab-profiles', this)" title="Профили трибун">
+      <i data-ico="layers3"></i> <span class="tab-txt">Профили</span> <span class="count" id="countProfiles">0</span>
     </button>
-    <button class="tab-btn" data-tab="tab-lists" onclick="switchTab('tab-lists', this)">
-      <i data-ico="filter"></i> White / Black
+    <button class="tab-btn" data-tab="tab-lists" onclick="switchTab('tab-lists', this)" title="White / Black List">
+      <i data-ico="scale"></i> <span class="tab-txt">White / Black</span>
     </button>
-    <button class="tab-btn" data-tab="tab-me" onclick="switchTab('tab-me', this)">
-      <i data-ico="user"></i> Мой профиль
+    <button class="tab-btn" data-tab="tab-me" onclick="switchTab('tab-me', this)" title="Мой профиль">
+      <i data-ico="userShield"></i> <span class="tab-txt">Мой профиль</span>
     </button>
-    <button class="tab-btn" data-tab="tab-stage" id="stageTabBtn" onclick="switchTab('tab-stage', this)">
-      <i data-ico="activity"></i> Статистика трибуны <span class="count count-soon">beta</span>
+    <button class="tab-btn is-sep" data-tab="tab-stage" id="stageTabBtn" onclick="switchTab('tab-stage', this)" title="Статистика трибуны">
+      <i data-ico="broadcast"></i> <span class="tab-txt">Трибуна</span> <span class="count count-soon">beta</span>
     </button>
-    <button class="tab-btn" data-tab="tab-history" onclick="switchTab('tab-history', this)">
-      <i data-ico="history"></i> История
+    <button class="tab-btn" data-tab="tab-history" onclick="switchTab('tab-history', this)" title="История парсингов">
+      <i data-ico="historyClock"></i> <span class="tab-txt">История</span>
     </button>
-    <button id="adminUsersTab" class="tab-btn" data-tab="tab-users" style="display:none" onclick="switchTab('tab-users', this)">
-      <i data-ico="users"></i> Пользователи <span class="count" id="countUsers">0</span>
+    <button id="adminUsersTab" class="tab-btn is-sep" data-tab="tab-users" style="display:none" onclick="switchTab('tab-users', this)" title="Пользователи">
+      <i data-ico="userGroup"></i> <span class="tab-txt">Люди</span> <span class="count" id="countUsers">0</span>
     </button>
-    <button id="adminTokensTab" class="tab-btn" data-tab="tab-tokens" style="display:none" onclick="switchTab('tab-tokens', this)">
-      <i data-ico="key"></i> Токены <span class="count" id="countTokens">0</span>
+    <button id="adminTokensTab" class="tab-btn" data-tab="tab-tokens" style="display:none" onclick="switchTab('tab-tokens', this)" title="Токены (слоты)">
+      <i data-ico="keyRound"></i> <span class="tab-txt">Токены</span> <span class="count" id="countTokens">0</span>
     </button>
-    <button id="adminStatsTab" class="tab-btn" data-tab="tab-stats" style="display:none" onclick="switchTab('tab-stats', this)">
-      <i data-ico="chart"></i> Статистика
+    <button id="adminStatsTab" class="tab-btn" data-tab="tab-stats" style="display:none" onclick="switchTab('tab-stats', this)" title="Статистика панели">
+      <i data-ico="gauge3"></i> <span class="tab-txt">Сводка</span>
     </button>
   </nav>
 
@@ -2465,9 +2741,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <h1>Парсинг трибуны</h1>
           <p>Участники, роли, White List и поднятые руки — одним запуском, без ручной сверки.</p>
           <div class="hb-badges">
-            <span class="hb-badge"><i data-ico="zap"></i> за пару секунд</span>
+            <span class="hb-badge"><i data-ico="speed"></i> за пару секунд</span>
             <span class="hb-badge"><i data-ico="shield"></i> без бана</span>
-            <span class="hb-badge"><i data-ico="history"></i> история запусков</span>
+            <span class="hb-badge"><i data-ico="historyClock"></i> история запусков</span>
           </div>
         </div>
         <div class="hb-right">
@@ -2493,7 +2769,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           </div>
 
           <button id="runParseBtn" onclick="runParser()" class="btn btn-primary btn-lg btn-block">
-            <i data-ico="radar"></i> Запустить парсинг
+            <i data-ico="radarSweep"></i> Запустить парсинг
           </button>
 
           <div class="parse-status" id="parseStatus">
@@ -2506,7 +2782,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <div class="head-row">
             <div class="card-label">Результат</div>
             <div class="row-actions">
-              <button onclick="toggleRaw()" class="btn btn-outline" id="rawBtn"><i data-ico="terminal"></i> Сырой текст</button>
+              <button onclick="toggleRaw()" class="btn btn-outline" id="rawBtn"><i data-ico="terminalCmd"></i> Сырой текст</button>
               <button onclick="copyOut()" class="btn btn-outline"><i data-ico="copy"></i> Копировать</button>
               <button onclick="saveTxt()" class="btn btn-outline"><i data-ico="download"></i> .txt</button>
             </div>
@@ -2537,7 +2813,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <!-- ---------- Профили ---------- -->
     <section id="tab-profiles" class="tab-section">
       <div class="page-head">
-        <div><h1><i data-ico="sliders"></i> Профили трибун</h1>
+        <div><h1><i data-ico="layers3"></i> Профили трибун</h1>
           <p>Каждая трибуна — ID канала и ID роли. Сохраните один раз и парсите в клик</p></div>
         <div class="head-stats">
           <div class="hs"><b id="profCount">0</b><span>профилей</span></div>
@@ -2546,7 +2822,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       </div>
       <div class="grid-2">
         <div class="black-card pad card-sticky">
-
+          <div class="card-label"><i data-ico="plusCircle2"></i>Новая трибуна</div>
           <form id="profileForm">
             <div class="input-group">
               <label for="profName">Название</label>
@@ -2564,15 +2840,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           </form>
         </div>
         <div class="black-card pad">
-
+          <div class="card-label"><i data-ico="layers3"></i>Сохранённые трибуны
+            <span class="cl-badge" id="profCountBadge">0</span></div>
           <div class="list-toolbar">
             <div class="search-box">
               <i data-ico="search"></i>
               <input type="text" id="profSearch" placeholder="Поиск по названию или ID" oninput="filterProfiles()">
             </div>
             <div class="view-switch">
-              <button class="vs-btn is-on" data-view="grid" onclick="setProfView('grid')" title="Плитка"><i data-ico="grid"></i></button>
-              <button class="vs-btn" data-view="list" onclick="setProfView('list')" title="Список"><i data-ico="list"></i></button>
+              <button class="vs-btn is-on" data-view="grid" onclick="setProfView('grid')" title="Плитка"><i data-ico="grid3"></i></button>
+              <button class="vs-btn" data-view="list" onclick="setProfView('list')" title="Список"><i data-ico="listBullet"></i></button>
             </div>
           </div>
           <div id="profilesList" class="pcard-grid"></div>
@@ -2583,7 +2860,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <!-- ---------- Списки ---------- -->
     <section id="tab-lists" class="tab-section">
       <div class="page-head">
-        <div><h1><i data-ico="filter"></i> White / Black List</h1>
+        <div><h1><i data-ico="scale"></i> White / Black List</h1>
           <p>Белый список — свои, чёрный — те, кого помечаем отдельно</p></div>
         <div class="head-stats">
           <div class="hs ok"><b id="wlCount">0</b><span>в белом</span></div>
@@ -2593,7 +2870,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <div class="grid-2">
         <div class="black-card pad list-card wl-card">
           <div class="lc-head">
-            <span class="lc-ico"><i data-ico="userCheck"></i></span>
+            <span class="lc-ico"><i data-ico="shieldCheck"></i></span>
             <div><b>White List</b><span>свои люди на трибуне</span></div>
           </div>
           <div class="lc-add">
@@ -2605,7 +2882,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
         <div class="black-card pad list-card bl-card">
           <div class="lc-head">
-            <span class="lc-ico"><i data-ico="ban"></i></span>
+            <span class="lc-ico"><i data-ico="shieldX"></i></span>
             <div><b>Black List</b><span>помечаем отдельно</span></div>
           </div>
           <div class="lc-add">
@@ -2621,7 +2898,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <!-- ---------- Мой профиль ---------- -->
     <section id="tab-me" class="tab-section">
       <div class="page-head">
-        <div><h1><i data-ico="user"></i> Мой профиль</h1>
+        <div><h1><i data-ico="userShield"></i> Мой профиль</h1>
           <p>Данные аккаунта, пароль и активные сессии</p></div>
       </div>
       <div class="me-hero">
@@ -2663,7 +2940,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               <div class="pw-meter" id="pwMeter2" data-score="0"><span></span><span></span><span></span><span></span></div>
               <div class="pw-text" id="pwText2">Надёжность пароля</div>
             </div>
-            <button type="submit" class="btn btn-primary btn-block"><i data-ico="shield"></i> Сменить пароль</button>
+            <button type="submit" class="btn btn-primary btn-block"><i data-ico="keyRound"></i> Сменить пароль</button>
           </form>
           <div class="head-row" style="margin-top:22px"><div class="card-label">Мои сессии</div></div>
           <div id="mySessions" class="list-box"></div>
@@ -2676,25 +2953,55 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <div id="stageLocked" class="locked-screen" style="display:none">
         <div class="locked-card">
           <div class="locked-glow"></div>
-          <div class="locked-ico"><i data-ico="sparkles"></i></div>
+          <div class="locked-ico"><i data-ico="telescope2"></i></div>
           <span class="locked-badge">в разработке</span>
           <h2>Статистика трибуны скоро появится</h2>
           <p>Мы собираем метрики по-новому: сессии захода людей, приход и уход по замерам,
              темп в минуту, пики и рекорды. Экран откроется, как только данные наберутся.</p>
           <ul class="locked-feats">
-            <li><i data-ico="timer"></i><span>Сессии: сколько длился заход и сколько людей прошло</span></li>
-            <li><i data-ico="gauge"></i><span>Темп прихода в минуту и оборот зрителей</span></li>
-            <li><i data-ico="flame"></i><span>Пики, средний онлайн и рекорды периода</span></li>
+            <li><i data-ico="hourglass2"></i><span>Сессии: сколько длился заход и сколько людей прошло</span></li>
+            <li><i data-ico="speed"></i><span>Темп прихода в минуту и оборот зрителей</span></li>
+            <li><i data-ico="trophy"></i><span>Пики, средний онлайн и рекорды периода</span></li>
           </ul>
           <div class="locked-foot">
             <button class="btn btn-primary" onclick="switchTab('tab-parser', document.querySelector('[data-tab=\'tab-parser\']'))">
-              <i data-ico="play"></i> К парсингу
+              <i data-ico="radarSweep"></i> К парсингу
             </button>
             <span class="muted">Пока доступна история парсингов</span>
           </div>
         </div>
       </div>
       <div id="stageLive">
+      <div class="watch-card" id="watchCard">
+        <div class="watch-glow"></div>
+        <div class="watch-head">
+          <div class="watch-title">
+            <span class="watch-ico"><i data-ico="sensor"></i></span>
+            <div>
+              <h3>Живой мониторинг трибуны</h3>
+              <p class="muted">Замер каждые несколько секунд: кто зашёл, кто вышел, как меняется онлайн</p>
+            </div>
+          </div>
+          <div class="watch-actions">
+            <select id="watchProfileSel" class="select-field"></select>
+            <select id="watchIntervalSel" class="select-field select-sm">
+              <option value="5">каждые 5 с</option>
+              <option value="8" selected>каждые 8 с</option>
+              <option value="15">каждые 15 с</option>
+              <option value="30">каждые 30 с</option>
+            </select>
+            <button class="btn btn-primary" id="watchToggle" onclick="toggleWatch()">
+              <i data-ico="play"></i> <span id="watchToggleTxt">Следить</span>
+            </button>
+          </div>
+        </div>
+        <div class="watch-body" id="watchBody">
+          <div class="watch-empty">
+            <i data-ico="sensor"></i>
+            <span>Нажмите «Следить» — и здесь появится поток: кто поднялся, кто ушёл, сколько людей на трибуне прямо сейчас</span>
+          </div>
+        </div>
+      </div>
       <div class="stage-hero">
         <div class="hero-glow"></div>
         <div class="hero-main">
@@ -2725,7 +3032,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <div class="dash-grid">
         <div class="panel panel-wide">
           <div class="panel-head">
-            <div><h3><i data-ico="chart"></i> Поток людей по часам</h3>
+            <div><h3><i data-ico="chartArea"></i> Поток людей по часам</h3>
               <p class="panel-sub">пришло и ушло за каждый час периода</p></div>
             <div class="legend"><span class="lg lg-in">пришло</span><span class="lg lg-out">ушло</span></div>
           </div>
@@ -2733,7 +3040,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <div id="stageChartX" class="chart-x"></div>
         </div>
         <div class="panel">
-          <div class="panel-head"><div><h3><i data-ico="wave"></i> Заполненность</h3>
+          <div class="panel-head"><div><h3><i data-ico="activityAlt"></i> Заполненность</h3>
             <p class="panel-sub" id="stageSparkSub">средняя по замерам</p></div></div>
           <div id="stageSparkWrap"></div>
         </div>
@@ -2741,28 +3048,28 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       <div class="dash-grid">
         <div class="panel panel-wide">
-          <div class="panel-head"><div><h3><i data-ico="timer"></i> Сессии трибуны</h3>
+          <div class="panel-head"><div><h3><i data-ico="hourglass3"></i> Сессии трибуны</h3>
             <p class="panel-sub">непрерывный заход людей: длительность, пик, темп</p></div>
             <span class="badge b-soft" id="sessionsBadge">0</span></div>
           <div id="stageSessions" class="session-list"></div>
         </div>
         <div class="panel">
-          <div class="panel-head"><div><h3><i data-ico="layers"></i> По профилям</h3>
+          <div class="panel-head"><div><h3><i data-ico="layers3"></i> По профилям</h3>
             <p class="panel-sub">пришло и ушло за период</p></div></div>
           <div id="stageProfiles" class="profile-list"></div>
           <div class="panel-split"></div>
-          <div class="panel-head"><div><h3><i data-ico="zap"></i> Активность</h3></div></div>
+          <div class="panel-head"><div><h3><i data-ico="pulse2"></i> Активность</h3></div></div>
           <div id="stageActivity" class="activity-list"></div>
         </div>
       </div>
 
       <div class="dash-grid">
         <div class="panel">
-          <div class="panel-head"><div><h3><i data-ico="pulse"></i> Последний замер</h3>
+          <div class="panel-head"><div><h3><i data-ico="radarSweep"></i> Последний замер</h3>
             <p class="panel-sub" id="stageFlowSub">—</p></div></div>
           <div class="flow" id="stageFlow">
-            <div class="flow-col"><h4><i data-ico="userPlus"></i> Пришли</h4><div id="flowIn" class="muted">—</div></div>
-            <div class="flow-col"><h4><i data-ico="userMinus"></i> Ушли</h4><div id="flowOut" class="muted">—</div></div>
+            <div class="flow-col"><h4><i data-ico="arrowDownRight"></i> Пришли</h4><div id="flowIn" class="muted">—</div></div>
+            <div class="flow-col"><h4><i data-ico="arrowUpRight"></i> Ушли</h4><div id="flowOut" class="muted">—</div></div>
           </div>
           <div class="flow-now">
             <div class="fn-label">Сейчас на трибуне</div>
@@ -2791,15 +3098,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <!-- ---------- История ---------- -->
     <section id="tab-history" class="tab-section">
       <div class="page-head">
-        <div><h1><i data-ico="history"></i> История парсингов</h1>
+        <div><h1><i data-ico="historyClock"></i> История парсингов</h1>
           <p>Каждый запуск: кто, когда, сколько на трибуне и что изменилось</p></div>
       </div>
       <div class="black-card pad">
         <div class="head-row">
           <div class="card-label">Все запуски</div>
           <div class="row-actions" style="gap:8px">
-            <button class="btn btn-outline" onclick="loadHistory()"><i data-ico="refresh"></i> Обновить</button>
-            <button class="btn btn-outline" onclick="downloadHistoryCsv()"><i data-ico="download"></i> CSV</button>
+            <button class="btn btn-outline" onclick="loadHistory()"><i data-ico="refreshCw"></i> Обновить</button>
+            <button class="btn btn-outline" onclick="downloadHistoryCsv()"><i data-ico="fileCsv"></i> CSV</button>
           </div>
         </div>
         <div id="historyList" class="list-box" style="max-height:none"></div>
@@ -2809,7 +3116,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <!-- ---------- Пользователи (админ) ---------- -->
     <section id="tab-users" class="tab-section">
       <div class="page-head">
-        <div><h1><i data-ico="users"></i> Пользователи</h1>
+        <div><h1><i data-ico="userGroup"></i> Пользователи</h1>
           <p>Профили, IP, сессии, баны и лимиты — только для админа</p></div>
       </div>
       <div class="black-card pad">
@@ -2822,15 +3129,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               <button onclick="setUserFilter('active', this)">Активные</button>
               <button onclick="setUserFilter('banned', this)">Забаненные</button>
             </div>
-            <button onclick="loadAdminUsers()" class="btn btn-outline btn-icon" title="Обновить"><i data-ico="refresh"></i></button>
+            <button onclick="loadAdminUsers()" class="btn btn-outline btn-icon" title="Обновить"><i data-ico="refreshCw"></i></button>
           </div>
         </div>
         <div class="metrics" id="adminUserMetrics" style="margin-bottom:16px">
-          <div class="metric"><div class="metric-label"><i data-ico="users"></i> Всего</div><div class="metric-value" id="auTotal">0</div></div>
-          <div class="metric"><div class="metric-label"><i data-ico="wifi"></i> Онлайн</div><div class="metric-value" id="auOnline">0</div><div class="metric-sub">активных сессий</div></div>
-          <div class="metric"><div class="metric-label"><i data-ico="ban"></i> Забанены</div><div class="metric-value" id="auBanned">0</div></div>
-          <div class="metric"><div class="metric-label"><i data-ico="gauge"></i> Парсингов 24ч</div><div class="metric-value" id="auParses24">0</div></div>
-          <div class="metric"><div class="metric-label"><i data-ico="timer"></i> Парсингов 7д</div><div class="metric-value" id="auParses7">0</div></div>
+          <div class="metric"><div class="metric-label"><i data-ico="userGroup"></i> Всего</div><div class="metric-value" id="auTotal">0</div></div>
+          <div class="metric"><div class="metric-label"><i data-ico="signal"></i> Онлайн</div><div class="metric-value" id="auOnline">0</div><div class="metric-sub">активных сессий</div></div>
+          <div class="metric"><div class="metric-label"><i data-ico="userBan"></i> Забанены</div><div class="metric-value" id="auBanned">0</div></div>
+          <div class="metric"><div class="metric-label"><i data-ico="radarSweep"></i> Парсингов 24ч</div><div class="metric-value" id="auParses24">0</div></div>
+          <div class="metric"><div class="metric-label"><i data-ico="calendar2"></i> Парсингов 7д</div><div class="metric-value" id="auParses7">0</div></div>
         </div>
         <div id="usersList" class="list-box" style="max-height:none"></div>
       </div>
@@ -2839,7 +3146,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <!-- ---------- Токены (админ) ---------- -->
     <section id="tab-tokens" class="tab-section">
       <div class="page-head">
-        <div><h1><i data-ico="key"></i> Токены и слоты</h1>
+        <div><h1><i data-ico="keyRound"></i> Токены и слоты</h1>
           <p>Подключение аккаунтов Discord и проверка их состояния</p></div>
       </div>
       <div class="grid-2">
@@ -2854,15 +3161,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               <label for="tokValue">Токен аккаунта Discord</label>
               <input type="password" id="tokValue" class="input-field mono" placeholder="Токен" required>
             </div>
-            <button type="submit" id="addTokBtn" class="btn btn-primary btn-block"><i data-ico="shield"></i> Проверить и добавить</button>
+            <button type="submit" id="addTokBtn" class="btn btn-primary btn-block"><i data-ico="shieldCheck"></i> Проверить и добавить</button>
           </form>
         </div>
         <div class="black-card pad">
           <div class="head-row">
-            <h2><i data-ico="server"></i> Слоты</h2>
+            <h2><i data-ico="serverStack"></i> Слоты</h2>
             <div class="head-right">
               <span class="hs ok sm"><b id="tokCount">0 / 0</b><span>рабочих</span></span>
-              <button onclick="verifyAllTokens()" class="btn btn-outline"><i data-ico="checkAll"></i> Проверить все</button>
+              <button onclick="verifyAllTokens()" class="btn btn-outline"><i data-ico="shield2"></i> Проверить все</button>
             </div>
           </div>
           <div id="tokensList" class="list-box"></div>
@@ -2873,7 +3180,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <!-- ---------- Статистика (админ) ---------- -->
     <section id="tab-stats" class="tab-section">
       <div class="page-head">
-        <div><h1><i data-ico="chart"></i> Статистика системы</h1>
+        <div><h1><i data-ico="gauge3"></i> Статистика системы</h1>
           <p>Пользователи, токены, парсинги и последние события</p></div>
       </div>
       <div class="grid-3" style="margin-bottom:18px">
@@ -2891,26 +3198,26 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
       </div>
       <div class="black-card pad" style="margin-bottom:16px">
-        <div class="head-row"><h2><i data-ico="chart"></i> Парсинги за неделю</h2></div>
+        <div class="head-row"><h2><i data-ico="chartLine"></i> Парсинги за неделю</h2></div>
         <div id="statsDaysBox" class="chart"></div>
         <div id="statsDaysX" class="chart-x"></div>
       </div>
       <div class="grid-3" style="margin-bottom:16px">
         <div class="black-card pad">
-          <div class="head-row"><h2><i data-ico="award"></i> Топ по парсингам</h2></div>
+          <div class="head-row"><h2><i data-ico="medal"></i> Топ по парсингам</h2></div>
           <div id="statsTopUsers" class="list-box"></div>
         </div>
         <div class="black-card pad">
-          <div class="head-row"><h2><i data-ico="ban"></i> Забаненные</h2></div>
+          <div class="head-row"><h2><i data-ico="shieldX"></i> Забаненные</h2></div>
           <div id="statsBannedBox" class="list-box"></div>
         </div>
         <div class="black-card pad">
-          <div class="head-row"><h2><i data-ico="clock"></i> Активность</h2></div>
+          <div class="head-row"><h2><i data-ico="pulse2"></i> Активность</h2></div>
           <div id="statsActivityBox" class="list-box"></div>
         </div>
       </div>
       <div class="black-card pad">
-        <div class="head-row"><h2><i data-ico="database"></i> Сводка</h2></div>
+        <div class="head-row"><h2><i data-ico="database2"></i> Сводка</h2></div>
         <div id="statsSummaryBox" class="list-box"></div>
       </div>
     </section>
@@ -2921,7 +3228,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <!-- ================= МОДАЛКА ПРОФИЛЯ ================= -->
 <div id="profileModal" style="display:none;position:fixed;inset:0;z-index:9800;background:rgba(4,5,8,.72);backdrop-filter:blur(6px);padding:24px;overflow:auto">
   <div class="black-card" style="max-width:620px;margin:6vh auto;padding:24px;position:relative">
-    <button onclick="closeProfile()" class="btn btn-outline btn-icon" style="position:absolute;right:16px;top:16px"><i data-ico="x"></i></button>
+    <button onclick="closeProfile()" class="btn btn-outline btn-icon" style="position:absolute;right:16px;top:16px" title="Закрыть"><i data-ico="close"></i></button>
     <div id="profileModalBody"></div>
   </div>
 </div>
@@ -3002,6 +3309,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     var bar = document.getElementById('scrollBar');
     var top = document.querySelector('.topbar');
     var nav = document.querySelector('.nav-tabs');
+    function navPill() {
+        if (!nav) return;
+        var act = nav.querySelector('.tab-btn.active');
+        if (!act || !act.offsetWidth) { nav.classList.remove('has-pill'); return; }
+        var x = act.offsetLeft - nav.scrollLeft;
+        nav.style.setProperty('--pill-x', x + 'px');
+        nav.style.setProperty('--pill-w', act.offsetWidth + 'px');
+        nav.classList.add('has-pill');
+    }
     function navHint() {
         if (!nav) return;
         var max = nav.scrollWidth - nav.clientWidth;
@@ -3013,6 +3329,30 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             nav.dataset.touched = '1';
             nav.style.setProperty('--navP', max > 0 ? (nav.scrollLeft / max) : 0);
         }
+        navPill();
+    }
+    window.navPill = navPill;
+
+    /* счётчики в меню: пустые — приглушены, при изменении — «пружинка» */
+    var _countSeen = {};
+    window.syncNavCounts = function () {
+        if (!nav) return;
+        nav.querySelectorAll('.count[id]').forEach(function (el) {
+            var val = (el.textContent || '').trim();
+            el.classList.toggle('is-zero', val === '0' || val === '' || val === '—');
+            if (val !== '' && _countSeen[el.id] !== undefined && _countSeen[el.id] !== val) {
+                el.classList.remove('pop');
+                void el.offsetWidth;
+                el.classList.add('pop');
+            }
+            _countSeen[el.id] = val;
+        });
+        navPill();
+    };
+    if (nav) {
+        new MutationObserver(function () { window.syncNavCounts(); })
+            .observe(nav, { childList: true, subtree: true, characterData: true });
+        setTimeout(function () { window.syncNavCounts(); }, 120);
     }
     if (nav) {
         nav.addEventListener('pointerdown', function () { nav.dataset.touched = '1'; }, { passive: true });
@@ -3072,7 +3412,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const w = document.getElementById('toastWrap');
         const el = document.createElement('div');
         el.className = 'toast ' + type;
-        const ic = type === 'err' ? 'alert' : (type === 'info' ? 'info' : 'check');
+        const ic = type === 'err' ? 'alertOctagon' : (type === 'info' ? 'help' : 'checkCircle');
         el.innerHTML = '<span class="toast-ico">' + ico(ic) + '</span><span class="toast-msg">' + esc(msg) + '</span><span class="toast-bar"></span>';
         w.appendChild(el);
         if (w.children.length > 3) w.firstElementChild.remove();
@@ -3258,11 +3598,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         } else {
             tabs.forEach(b => b.classList.toggle('active', b.dataset.tab === tabId));
         }
+        if (window.navPill) requestAnimationFrame(navPill);
+        setTimeout(() => { if (window.navPill) navPill(); }, 420);
 
         if (tabId === 'tab-stats') loadAdminStats();
         if (tabId === 'tab-users') loadAdminUsers();
         if (tabId === 'tab-me') loadMySessions();
-        if (tabId === 'tab-stage' && (state.current_user || {}).role === 'admin') loadStageStats();
+        if (tabId === 'tab-stage' && (state.current_user || {}).role === 'admin') {
+            loadStageStats();
+            loadWatchProfiles();
+        }
         if (tabId === 'tab-history') loadHistory();
         window.scrollTo({ top: 0, behavior: 'smooth' });
     }
@@ -3303,6 +3648,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const pc = document.getElementById('profCount'), pr = document.getElementById('profReady');
         if (pc) pc.textContent = state.profiles.length;
         if (pr) pr.textContent = state.profiles.length;
+        const pcb = document.getElementById('profCountBadge');
+        if (pcb) pcb.textContent = state.profiles.length;
         document.getElementById('countTokens').textContent = state.accounts.length;
 
         const selSlot = document.getElementById('selectSlot');
@@ -3326,10 +3673,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (bs) bs.textContent = state.blacklist.length;
         document.getElementById('wlChips').innerHTML = state.whitelist.length
             ? state.whitelist.map((id, i) => `<div class="chip wl" style="--i:${i}"><span>${esc(id)}</span><button onclick="delListId('whitelist','${esc(id)}')" aria-label="Удалить">${ico('x')}</button></div>`).join('')
-            : `<div class="chips-empty">${ico('userCheck')}<span>Белый список пуст</span></div>`;
+            : `<div class="chips-empty">${ico('shieldCheck')}<span>Белый список пуст</span></div>`;
         document.getElementById('blChips').innerHTML = state.blacklist.length
             ? state.blacklist.map((id, i) => `<div class="chip bl" style="--i:${i}"><span>${esc(id)}</span><button onclick="delListId('blacklist','${esc(id)}')" aria-label="Удалить">${ico('x')}</button></div>`).join('')
-            : `<div class="chips-empty">${ico('ban')}<span>Чёрный список пуст</span></div>`;
+            : `<div class="chips-empty">${ico('shieldX')}<span>Чёрный список пуст</span></div>`;
 
         if (isAdmin) {
             const tokBox = document.getElementById('tokensList');
@@ -3339,7 +3686,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                     const ok = acc.status === 'valid';
                     return `<div class="pcard token ${ok ? 'is-ok' : 'is-bad'}" style="--i:${i}">
                         <div class="tk-top">
-                            <div class="pcard-ico">${ico('key')}</div>
+                            <div class="pcard-ico">${ico('keyRound')}</div>
                             <div class="tk-name">
                                 <b>Слот #${acc.slot_number ?? '—'}</b>
                                 <span>${esc(acc.label || 'без метки')}</span>
@@ -3351,12 +3698,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                             <div class="tk-row"><span class="tk-k">токен</span><span class="tk-v mono">${esc(acc.masked_token || '—')}</span></div>
                         </div>
                         <div class="tk-foot">
-                            <button class="btn btn-outline btn-xs" onclick="verifyOne('${esc(acc.id)}')">${ico('refresh')} Проверить</button>
+                            <button class="btn btn-outline btn-xs" onclick="verifyOne('${esc(acc.id)}')">${ico('shield2')} Проверить</button>
                             <button class="icon-act danger" title="Удалить" onclick="delToken('${esc(acc.id)}')">${ico('trash')}</button>
                         </div>
                     </div>`;
                 }).join('')
-                : `<div class="empty-state">${ico('key')}<b>Нет подключённых токенов</b><span>Добавьте токен в форме слева</span></div>`;
+                : `<div class="empty-state">${ico('keyRound')}<b>Нет подключённых токенов</b><span>Добавьте токен в форме слева</span></div>`;
             PIcons(tokBox);
             const tkc = document.getElementById('tokCount');
             if (tkc) tkc.textContent = state.accounts.filter(a => a.status === 'valid').length + ' / ' + state.accounts.length;
@@ -3453,7 +3800,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             if (banned) {
                 banned.innerHTML = (o.banned && o.banned.length)
                     ? o.banned.map(b => `<div class="row-card"><div class="row-main">
-                        <div class="row-title">${esc(b.username)} <span class="badge-status banned">${ico('ban')} бан</span></div>
+                        <div class="row-title">${esc(b.username)} <span class="badge-status banned">${ico('userBan')} бан</span></div>
                         <div class="row-sub">${esc(b.ban_reason || 'без причины')} · ${fmtDate(b.banned_at)}</div></div></div>`).join('')
                     : '<div class="empty"><div class="empty-ico">' + ico('shieldCheck') + '</div><h4>Забаненных нет</h4></div>';
             }
@@ -3484,16 +3831,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                         <div class="row-title user-name">${esc(u.username)}
                             <span class="badge ${u.role === 'admin' ? 'b-admin' : 'b-role'}">${esc(u.role)}</span>
                             <span class="badge mono">ID ${esc(u.account_id)}</span>
-                            ${u.banned ? `<span class="badge-status banned">${ico('ban')} забанен</span>` : ''}
-                            ${u.sessions ? `<span class="badge-status ok">${ico('wifi')} ${u.sessions} сесс.</span>` : ''}
-                            ${u.parse_limit ? `<span class="badge-status limited">${ico('gauge')} лимит ${u.parse_limit}</span>` : ''}
+                            ${u.banned ? `<span class="badge-status banned">${ico('userBan')} забанен</span>` : ''}
+                            ${u.sessions ? `<span class="badge-status ok">${ico('signal')} ${u.sessions} сесс.</span>` : ''}
+                            ${u.parse_limit ? `<span class="badge-status limited">${ico('gauge3')} лимит ${u.parse_limit}</span>` : ''}
                         </div>
                         <div class="row-sub">IP ${esc(u.last_ip || '—')} · вход ${fmtDate(u.last_login_at)} · парсингов ${u.parses_count}${u.last_parse_at ? ' · последний ' + fmtDate(u.last_parse_at) : ''}</div>
                         ${u.banned && u.ban_reason ? `<div class="row-sub" style="color:rgb(var(--bad-rgb))">Причина: ${esc(u.ban_reason)}</div>` : ''}
                     </div>
-                    <div class="chev">${ico('chevron')}</div>
+                    <div class="chev">${ico('chevronRight')}</div>
                 </div>`).join('')
-            : `<div class="empty"><div class="empty-ico">${ico('users')}</div><h4>${userFilter === 'banned' ? 'Забаненных нет' : 'Пользователей нет'}</h4><p>Здесь появятся все, кто зарегистрировался в панели.</p></div>`;
+            : `<div class="empty"><div class="empty-ico">${ico('userGroup')}</div><h4>${userFilter === 'banned' ? 'Забаненных нет' : 'Пользователей нет'}</h4><p>Здесь появятся все, кто зарегистрировался в панели.</p></div>`;
         PIcons(document.getElementById('usersList'));
     }
 
@@ -3543,7 +3890,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
                 <div class="grid-2" style="gap:16px">
                     <div>
-                        <div class="head-row"><h2>${ico('fingerprint')} Данные входа</h2></div>
+                        <div class="head-row"><h2>${ico('scanFace')} Данные входа</h2></div>
                         <div class="kv">
                             <div class="kv-row"><span class="k">IP</span><span class="v mono">${esc(u.last_ip || '—')}</span></div>
                             <div class="kv-row"><span class="k">Браузер</span><span class="v">${esc(shortUa(u.last_ua))}</span></div>
@@ -3554,7 +3901,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                         </div>
                     </div>
                     <div>
-                        <div class="head-row"><h2>${ico('key')} Управление</h2></div>
+                        <div class="head-row"><h2>${ico('userCog')} Управление</h2></div>
                         <div class="ucard-actions">
                             <button class="btn ${u.banned ? 'btn-primary' : 'btn-danger'}" onclick="adminToggleBan('${esc(u.username)}', ${u.banned ? 'false' : 'true'})">
                                 <i data-ico="${u.banned ? 'shieldCheck' : 'ban'}"></i> ${u.banned ? 'Разбанить' : 'Забанить'}
@@ -3585,24 +3932,24 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                     </div>
                 </div>
 
-                <div class="head-row" style="margin-top:20px"><h2>${ico('wifi')} Сессии (${u.sessions.length})</h2></div>
+                <div class="head-row" style="margin-top:20px"><h2>${ico('signal')} Сессии (${u.sessions.length})</h2></div>
                 <div class="list-box">
                     ${u.sessions.length ? u.sessions.map(s => `
                         <div class="row-card"><div class="row-main">
                             <div class="row-title mono">${esc(s.ip)}</div>
                             <div class="row-sub">${esc(shortUa(s.ua))} · активность ${fmtDate(s.last_seen)}</div>
                         </div><div class="row-actions"><span class="live-dot"></span></div></div>`).join('')
-                    : `<div class="empty"><div class="empty-ico">${ico('wifi')}</div><h4>Нет активных сессий</h4></div>`}
+                    : `<div class="empty"><div class="empty-ico">${ico('monitor')}</div><h4>Нет активных сессий</h4></div>`}
                 </div>
 
-                <div class="head-row" style="margin-top:20px"><h2>${ico('sliders')} Профили (${u.profiles.length})</h2></div>
+                <div class="head-row" style="margin-top:20px"><h2>${ico('layers3')} Профили (${u.profiles.length})</h2></div>
                 <div class="list-box">
                     ${u.profiles.length ? u.profiles.map(p => `
                         <div class="row-card"><div class="row-main">
                             <div class="row-title">${esc(p.name)}</div>
                             <div class="row-sub mono">stage ${esc(p.channel_id)} · role ${esc(p.role_id)}</div>
                         </div></div>`).join('')
-                    : `<div class="empty"><div class="empty-ico">${ico('sliders')}</div><h4>Профилей нет</h4></div>`}
+                    : `<div class="empty"><div class="empty-ico">${ico('layers3')}</div><h4>Профилей нет</h4></div>`}
                 </div>
                 <p class="muted" style="margin-top:10px">ID может задать только администратор: 3–24 символа, латиница, цифры, _ и -.</p>
             `;
@@ -3704,6 +4051,172 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
 
+    /* ================= живой мониторинг трибуны ================= */
+    let watchId = null, watchTimer = null, watchData = null;
+
+    function watchEls() {
+        return {
+            sel: document.getElementById('watchProfileSel'),
+            int: document.getElementById('watchIntervalSel'),
+            btn: document.getElementById('watchToggle'),
+            body: document.getElementById('watchBody'),
+        };
+    }
+
+    async function loadWatchProfiles() {
+        const { sel } = watchEls();
+        if (!sel) return;
+        try {
+            const st = await api('/api/stage/stats?hours=24&profile_id=');
+            const list = st.available_profiles || [];
+            const wanted = list.map(p => p.id + '|' + p.name).join(',');
+            if (sel.dataset.filled !== wanted) {
+                const keep = sel.value;
+                sel.innerHTML = list.length
+                    ? list.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('')
+                    : '<option value="">Нет профилей</option>';
+                sel.dataset.filled = wanted;
+                if (keep) sel.value = keep;
+            }
+        } catch (_) { /* нет прав или профилей — оставляем как есть */ }
+    }
+
+    async function toggleWatch() {
+        const { sel, int, btn } = watchEls();
+        if (watchId) { stopWatch(); return; }
+        const profileId = sel && sel.value;
+        if (!profileId) { toast('Сначала создайте профиль трибуны', 'err'); return; }
+        const slot = document.getElementById('selectSlot');
+        const accountId = (slot && slot.value) || '';
+        btn.classList.add('is-busy');
+        btn.disabled = true;
+        try {
+            const r = await api('/api/watch/start', {
+                method: 'POST',
+                body: JSON.stringify({
+                    profile_id: profileId,
+                    account_id: accountId,
+                    interval: Number(int && int.value || 8),
+                }),
+            });
+            watchId = r.watch.id;
+            watchData = r.watch;
+            btn.classList.remove('is-busy');
+            btn.disabled = false;
+            btn.classList.add('is-on');
+            const card = document.getElementById('watchCard');
+            if (card) card.classList.add('is-live');
+            btn.innerHTML = `<i data-ico="square"></i> Остановить`;
+            if (window.PIcons) PIcons(btn);
+            toast('Мониторинг запущен', 'ok');
+            renderWatch();
+            watchTimer = setInterval(pollWatch, 3000);
+        } catch (e) {
+            btn.classList.remove('is-busy');
+            btn.disabled = false;
+            toast(e.message || 'Не удалось запустить мониторинг', 'err');
+        }
+    }
+
+    function stopWatch(silent) {
+        if (watchTimer) { clearInterval(watchTimer); watchTimer = null; }
+        if (watchId) {
+            api(`/api/watch/${watchId}/stop`, { method: 'POST' }).catch(() => {});
+        }
+        watchId = null;
+        const { btn } = watchEls();
+        const card = document.getElementById('watchCard');
+        if (card) card.classList.remove('is-live');
+        if (btn) {
+            btn.classList.remove('is-on');
+            btn.disabled = false;
+            btn.innerHTML = `<i data-ico="play"></i> Следить`;
+            if (window.PIcons) PIcons(btn);
+        }
+        if (!silent) toast('Мониторинг остановлен', 'info');
+    }
+
+    async function pollWatch() {
+        if (!watchId) return;
+        try {
+            const r = await api(`/api/watch/${watchId}`);
+            watchData = r.watch;
+            renderWatch();
+            if (!r.watch.running) stopWatch(true);
+        } catch (e) {
+            stopWatch(true);
+        }
+    }
+
+    function fmtClock(ts) {
+        const d = new Date(ts * 1000);
+        return d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    }
+
+    function renderWatch() {
+        const { body } = watchEls();
+        const w = watchData;
+        if (!body || !w) return;
+
+        const series = w.series || [];
+        const maxN = Math.max(1, ...series.map(p => p.n));
+        const pts = series.length > 1
+            ? series.map((p, i) => `${(i / (series.length - 1)) * 100},${40 - (p.n / maxN) * 36}`).join(' ')
+            : '';
+        const spark = pts
+            ? `<svg class="watch-spark" viewBox="0 0 100 42" preserveAspectRatio="none">
+                 <polyline points="${pts}" fill="none" stroke="currentColor" stroke-width="1.6"
+                           stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+               </svg>`
+            : '';
+
+        const events = (w.events || []).slice(0, 14).map(e => `
+            <li class="w-ev ${e.kind}">
+              <span class="w-ev-ico">${window.PIcon ? PIcon(e.kind === 'join' ? 'arrowDownRight' : 'arrowUpRight', 'ico-sm') : ''}</span>
+              <span class="w-ev-name">${esc(e.name || e.uid)}</span>
+              <span class="w-ev-kind">${e.kind === 'join' ? 'поднялся' : 'ушёл'}</span>
+              <span class="w-ev-time">${fmtClock(e.ts)}</span>
+            </li>`).join('') || '<li class="w-ev empty">Пока тихо — никто не заходил и не выходил</li>';
+
+        body.innerHTML = `
+          <div class="watch-kpis">
+            <div class="w-kpi">
+              <span class="w-k">сейчас на трибуне</span>
+              <b class="w-v" id="wNow">${w.online}</b>
+              <span class="w-sub">пик ${w.peak}</span>
+            </div>
+            <div class="w-kpi ok">
+              <span class="w-k">пришло</span>
+              <b class="w-v">+${w.joined_total}</b>
+              <span class="w-sub">за ${Math.floor(w.elapsed / 60)} мин</span>
+            </div>
+            <div class="w-kpi bad">
+              <span class="w-k">ушло</span>
+              <b class="w-v">−${w.left_total}</b>
+              <span class="w-sub">замеров: ${w.ticks}</span>
+            </div>
+            <div class="w-kpi">
+              <span class="w-k">баланс</span>
+              <b class="w-v">${w.joined_total - w.left_total >= 0 ? '+' : ''}${w.joined_total - w.left_total}</b>
+              <span class="w-sub">${w.running ? 'мониторинг идёт' : 'остановлен'}</span>
+            </div>
+          </div>
+          <div class="watch-grid">
+            <div class="w-panel">
+              <div class="w-panel-head"><i data-ico="chartArea"></i><span>Поток онлайна</span>
+                <em>${w.running ? '<span class="sp-dot live"></span> live' : 'пауза'}</em></div>
+              <div class="watch-chart">${spark || '<div class="w-chart-empty">ждём первых замеров…</div>'}</div>
+            </div>
+            <div class="w-panel">
+              <div class="w-panel-head"><i data-ico="sensor"></i><span>Кто пришёл и ушёл</span></div>
+              <ul class="w-events">${events}</ul>
+            </div>
+          </div>
+          ${w.last_error ? `<div class="w-err"><i data-ico="alertOctagon"></i> ${esc(w.last_error)}</div>` : ''}
+        `;
+        if (window.PIcons) PIcons(body);
+    }
+
     /* ================= статистика трибуны ================= */
     let stageRange = 24;
     function setStageRange(h, btn) {
@@ -3740,24 +4253,24 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
             // мини-сводка справа
             document.getElementById('stageMini').innerHTML = [
-                ['trendingUp', 'Средняя', fmtNum(st.avg_total) + ' чел'],
-                ['flame', 'Пик', fmtNum(st.max_total) + ' чел'],
-                ['timer', 'Средняя сессия', st.avg_session_duration_human || '—'],
-                ['activity', 'Замеров', fmtNum(st.runs)]
+                ['users', 'Средняя', fmtNum(st.avg_total) + ' чел'],
+                ['trophy', 'Пик', fmtNum(st.max_total) + ' чел'],
+                ['hourglass3', 'Средняя сессия', st.avg_session_duration_human || '—'],
+                ['radarSweep', 'Замеров', fmtNum(st.runs)]
             ].map(([ic, label, val]) => `<div class="mini-row"><i data-ico="${ic}"></i>
                 <span>${label}</span><b>${val}</b></div>`).join('');
 
             // KPI
             const kpi = [
-                { ico: 'userPlus', label: 'Пришло', value: '+' + fmtNum(st.joined), tone: 'ok',
+                { ico: 'arrowDownRight', label: 'Пришло', value: '+' + fmtNum(st.joined), tone: 'ok',
                   sub: `${fmtNum(st.avg_joined)} на сессию` },
-                { ico: 'userMinus', label: 'Ушло', value: '−' + fmtNum(st.left), tone: 'bad',
+                { ico: 'arrowUpRight', label: 'Ушло', value: '−' + fmtNum(st.left), tone: 'bad',
                   sub: `${fmtNum(st.avg_left)} на сессию` },
-                { ico: 'gauge', label: 'Темп прихода', value: fmtNum(st.avg_rate), unit: 'чел/мин', tone: '',
+                { ico: 'speed', label: 'Темп прихода', value: fmtNum(st.avg_rate), unit: 'чел/мин', tone: '',
                   sub: `медиана ${fmtNum(st.median_rate)} · макс ${fmtNum(st.max_rate)}` },
-                { ico: 'activity', label: 'Баланс', value: (st.net > 0 ? '+' : '') + fmtNum(st.net),
+                { ico: 'scale', label: 'Баланс', value: (st.net > 0 ? '+' : '') + fmtNum(st.net),
                   tone: st.net > 0 ? 'ok' : st.net < 0 ? 'bad' : '', sub: 'пришло минус ушло' },
-                { ico: 'door', label: 'Сессий', value: fmtNum(st.sessions), tone: '',
+                { ico: 'hourglass3', label: 'Сессий', value: fmtNum(st.sessions), tone: '',
                   sub: 'по ' + (stageRange >= 24 ? Math.round(stageRange / 24) + ' дн' : stageRange + ' ч') }
             ];
             document.getElementById('stageKpi').innerHTML = kpi.map((k, i) => `
@@ -3801,10 +4314,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 : 'замеров пока не было';
             if (last) {
                 inBox.innerHTML = last.joined
-                    ? `<div class="flow-item in">${ico('userPlus')} +${last.joined}<span class="badge-mini">${fmtDate(last.ts)}</span></div>`
+                    ? `<div class="flow-item in">${ico('arrowDownRight')} +${last.joined}<span class="badge-mini">${fmtDate(last.ts)}</span></div>`
                     : '<span class="muted">Никто не пришёл</span>';
                 outBox.innerHTML = last.left
-                    ? `<div class="flow-item out">${ico('userMinus')} −${last.left}<span class="badge-mini">${fmtDate(last.ts)}</span></div>`
+                    ? `<div class="flow-item out">${ico('arrowUpRight')} −${last.left}<span class="badge-mini">${fmtDate(last.ts)}</span></div>`
                     : '<span class="muted">Никто не ушёл</span>';
             } else {
                 inBox.innerHTML = '<span class="muted">—</span>';
@@ -3827,15 +4340,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                             <div class="session-dur">${x.duration_human}</div>
                         </div>
                         <div class="session-stats">
-                            <span class="ss in">${ico('userPlus')} +${x.joined}</span>
-                            <span class="ss out">${ico('userMinus')} −${x.left}</span>
-                            <span class="ss">${ico('flame')} пик ${x.peak}</span>
-                            <span class="ss">${ico('gauge')} ${x.joined_per_minute == null ? '—' : fmtNum(x.joined_per_minute)}/мин</span>
-                            <span class="ss">${ico('repeat')} оборот ${x.turnover}</span>
+                            <span class="ss in">${ico('arrowDownRight')} +${x.joined}</span>
+                            <span class="ss out">${ico('arrowUpRight')} −${x.left}</span>
+                            <span class="ss">${ico('trophy')} пик ${x.peak}</span>
+                            <span class="ss">${ico('speed')} ${x.joined_per_minute == null ? '—' : fmtNum(x.joined_per_minute)}/мин</span>
+                            <span class="ss">${ico('rotate')} оборот ${x.turnover}</span>
                         </div>
                         <div class="session-when">${fmtDate(x.start)} — ${fmtDate(x.end)}</div>
                     </div>`).join('')
-                : `<div class="empty"><div class="empty-ico">${ico('timer')}</div>
+                : `<div class="empty"><div class="empty-ico">${ico('hourglass3')}</div>
                     <h4>Пока нет сессий</h4><p>Запустите парсинг трибуны — сессии появятся сами.</p></div>`;
 
             // профили
@@ -3852,13 +4365,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                         <div class="prow-nums"><span class="in">+${p.joined}</span><span class="out">−${p.left}</span>
                             <span class="muted">пик ${p.peak} · средняя ${fmtNum(p.avg_total)}</span></div>
                     </div>`).join('')
-                : `<div class="empty"><div class="empty-ico">${ico('layers')}</div><h4>Нет данных</h4></div>`;
+                : `<div class="empty"><div class="empty-ico">${ico('layers3')}</div><h4>Нет данных</h4></div>`;
 
             // лента активности периода (из сессий и последнего замера)
             const feed = [];
-            if (last) feed.push({ ico: 'pulse', text: `Замер: ${last.total} на трибуне, +${last.joined} / −${last.left}`, ts: last.ts, tone: 'p' });
-            sess.slice(0, 4).forEach(x => feed.push({ ico: 'door', text: `Сессия «${x.name}» — ${x.duration_human}, пик ${x.peak}`, ts: x.end, tone: '' }));
-            if (st.hottest_hour) feed.push({ ico: 'flame', text: `Пик прихода в ${st.hottest_hour.label} (+${st.hottest_hour.joined})`, ts: st.hottest_hour.ts, tone: 'warn' });
+            if (last) feed.push({ ico: 'radarSweep', text: `Замер: ${last.total} на трибуне, +${last.joined} / −${last.left}`, ts: last.ts, tone: 'p' });
+            sess.slice(0, 4).forEach(x => feed.push({ ico: 'hourglass3', text: `Сессия «${x.name}» — ${x.duration_human}, пик ${x.peak}`, ts: x.end, tone: '' }));
+            if (st.hottest_hour) feed.push({ ico: 'trophy', text: `Пик прихода в ${st.hottest_hour.label} (+${st.hottest_hour.joined})`, ts: st.hottest_hour.ts, tone: 'warn' });
             document.getElementById('stageActivity').innerHTML = feed.length
                 ? feed.map((f, i) => `<div class="act ${f.tone}" style="--i:${i}">
                     <i data-ico="${f.ico}"></i><div><p>${esc(f.text)}</p><span>${fmtDate(f.ts)}</span></div></div>`).join('')
@@ -3866,12 +4379,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
             // рекорды
             const recs = [
-                ['flame', 'Пик заполненности', fmtNum(st.max_total) + ' чел'],
-                ['timer', 'Самая долгая сессия', st.longest_session ? st.longest_session.duration_human : '—'],
-                ['gauge', 'Максимальный темп', fmtNum(st.max_rate) + ' /мин'],
-                ['userPlus', 'Больше всего пришло', sess.length ? Math.max(...sess.map(x => x.joined)) + ' чел' : '—'],
-                ['hand', 'Пик поднятых рук', st.last && st.last.hands ? fmtNum(st.last.hands) + ' чел' : '—'],
-                ['trendingUp', 'Средний онлайн', fmtNum(st.avg_total) + ' чел']
+                ['trophy', 'Пик заполненности', fmtNum(st.max_total) + ' чел'],
+                ['hourglass3', 'Самая долгая сессия', st.longest_session ? st.longest_session.duration_human : '—'],
+                ['speed', 'Максимальный темп', fmtNum(st.max_rate) + ' /мин'],
+                ['arrowDownRight', 'Больше всего пришло', sess.length ? Math.max(...sess.map(x => x.joined)) + ' чел' : '—'],
+                ['handRaise', 'Пик поднятых рук', st.last && st.last.hands ? fmtNum(st.last.hands) + ' чел' : '—'],
+                ['users', 'Средний онлайн', fmtNum(st.avg_total) + ' чел']
             ];
             document.getElementById('stageRecords').innerHTML = recs.map(([ic, label, val], i) => `
                 <div class="rec" style="--i:${i}"><i data-ico="${ic}"></i><span>${label}</span><b>${val}</b></div>`).join('');
@@ -3911,7 +4424,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const chart = document.getElementById('stageChart');
         const xlab = document.getElementById('stageChartX');
         if (!series.length) {
-            chart.innerHTML = `<div class="empty" style="width:100%"><div class="empty-ico">${ico('chart')}</div>
+            chart.innerHTML = `<div class="empty" style="width:100%"><div class="empty-ico">${ico('chartArea')}</div>
                 <h4>Нет данных</h4><p>Запустите парсинг несколько раз.</p></div>`;
             xlab.innerHTML = '';
             return;
@@ -3959,22 +4472,22 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         try {
             const r = await api('/api/history?limit=120');
             if (!r.history.length) {
-                box.innerHTML = `<div class="empty"><div class="empty-ico">${ico('history')}</div><h4>История пуста</h4><p>Каждый запуск парсинга сохраняется здесь: сколько людей было, сколько пришло и ушло.</p></div>`;
+                box.innerHTML = `<div class="empty"><div class="empty-ico">${ico('historyClock')}</div><h4>История пуста</h4><p>Каждый запуск парсинга сохраняется здесь: сколько людей было, сколько пришло и ушло.</p></div>`;
                 return;
             }
             const shown = r.history.slice(0, historyLimit);
             box.innerHTML = shown.map((h, i) => {
-                const jp = h.joined > 0 ? `<span class="badge-status ok">${ico('arrowUp')} +${h.joined}</span>` : '';
-                const lp = h.left > 0 ? `<span class="badge-status banned">${ico('arrowDown')} −${h.left}</span>` : '';
+                const jp = h.joined > 0 ? `<span class="badge-status ok">${ico('trendingUp')} +${h.joined}</span>` : '';
+                const lp = h.left > 0 ? `<span class="badge-status banned">${ico('trendingDown')} −${h.left}</span>` : '';
                 const rate = (h.joined_per_minute !== null && h.joined_per_minute !== undefined)
-                    ? `<span class="badge-status muted">${ico('gauge')} ${fmtNum(h.joined_per_minute)}/мин</span>` : '';
+                    ? `<span class="badge-status muted">${ico('speed')} ${fmtNum(h.joined_per_minute)}/мин</span>` : '';
                 const fill = h.peak ? Math.min(100, Math.round((h.total / h.peak) * 100)) : 0;
                 const t = new Date(String(h.ts).replace(' ', 'T'));
                 const okT = !isNaN(t.getTime());
                 const hm = okT ? String(t.getHours()).padStart(2, '0') + ':' + String(t.getMinutes()).padStart(2, '0') : '—';
-                const dd = okT ? String(t.getDate()).padStart(2, '0') + '.' + String(t.getMonth() + 1).padStart(2, '0') : '';
+                const dd = okT ? String(t.getDate()).padStart(2, '0') + '.' + String(t.getMonth() + 1).padStart(2, '0') : '—';
                 return `<div class="hist-row" style="animation:fadeUp .35s var(--spring) both;animation-delay:${Math.min(i * 22, 260)}ms">
-                    <div class="hr-time"><b>${hm}</b><span>${dd}</span></div>
+                    <div class="hr-time"><b>${hm}</b><span class="hr-date">${dd}</span></div>
                     <div class="hr-main">
                         <div class="hr-top">${esc(h.profile_name || '—')}<span class="hr-total">${h.total}</span></div>
                         <div class="hr-bar"><i style="width:${fill}%"></i></div>
@@ -3983,7 +4496,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                     <div class="hr-delta">${jp}${lp}${rate}</div>
                 </div>`;
             }).join('') + (r.history.length > historyLimit
-                ? `<button class="btn btn-outline btn-block" style="margin-top:10px" onclick="historyLimit += 120; loadHistory()">Показать ещё</button>`
+                ? `<button class="btn btn-outline btn-block" style="margin-top:12px" onclick="historyLimit += 120; loadHistory()">${ico('plusCircle2')} Показать ещё</button>`
                 : '');
             box.classList.toggle('compact', historyCompact);
             hydrate(box);
@@ -4040,7 +4553,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const btn = document.getElementById('runParseBtn');
         btn.disabled = true;
         btn.classList.add('is-busy');
-        btn.innerHTML = ico('refresh') + ' Парсинг…';
+        btn.innerHTML = ico('loader') + ' Парсинг…';
         setParseStatus('busy', 'Идём на трибуну', 'Подключаемся к Discord и собираем участников…');
         try {
             const res = await api('/api/parse', { method: 'POST', body: JSON.stringify({ account_id, profile_id }) });
@@ -4074,7 +4587,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         } finally {
             btn.disabled = false;
             btn.classList.remove('is-busy');
-            btn.innerHTML = ico('radar') + ' Запустить парсинг';
+            btn.innerHTML = ico('radarSweep') + ' Запустить парсинг';
             const oe = document.getElementById('outEmpty');
             if (oe) oe.style.display = (document.getElementById('parseOut').value || '').trim() ? 'none' : 'grid';
         }
@@ -4100,7 +4613,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const total = Math.max(1, d.total_in_stage || all.length);
         board.innerHTML = `
             <div class="mb-head">
-                <div class="mb-title">${ico('users')} Участники <span class="mb-count">${all.length}</span></div>
+                <div class="mb-title">${ico('userGroup')} Участники <span class="mb-count">${all.length}</span></div>
                 <div class="mb-legend">
                     <span class="lgd role">с ролью ${withRole.length}</span>
                     <span class="lgd wl">WL ${wl.length}</span>
@@ -4144,7 +4657,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const total = Math.max(1, d.total_in_stage || all.length);
         const has = (arr, line, id) => arr.some(x => (id && x.indexOf(id) >= 0) || x === line);
         board.innerHTML =
-            '<div class="mb-head"><div class="mb-title">' + ico('users') + ' Участники <span class="mb-count">' + all.length + '</span></div>' +
+            '<div class="mb-head"><div class="mb-title">' + ico('userGroup') + ' Участники <span class="mb-count">' + all.length + '</span></div>' +
             '<div class="mb-legend"><span class="lgd role">с ролью ' + withRole.length + '</span>' +
             '<span class="lgd wl">WL ' + wl.length + '</span>' +
             '<span class="lgd hand">рука ' + hands.length + '</span></div></div>' +
@@ -4195,16 +4708,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                               String(p.role_id).includes(profQuery))
             : all;
         if (!all.length) {
-            box.innerHTML = `<div class="empty-state">${ico('folder')}<b>Пока ни одного профиля</b><span>Заполните форму слева — трибуна появится здесь</span></div>`;
+            box.innerHTML = `<div class="empty-state">${ico('layers3')}<b>Пока ни одного профиля</b><span>Заполните форму слева — трибуна появится здесь</span></div>`;
             return;
         }
         if (!list.length) {
-            box.innerHTML = `<div class="empty-state">${ico('search')}<b>Ничего не нашлось</b><span>Попробуйте другое название или ID</span></div>`;
+            box.innerHTML = `<div class="empty-state">${ico('searchAlt')}<b>Ничего не нашлось</b><span>Попробуйте другое название или ID</span></div>`;
             return;
         }
         box.innerHTML = list.map((p, i) => `
             <div class="pcard prof" style="--i:${i}">
-                <div class="pcard-ico">${ico('radar')}</div>
+                <div class="pcard-ico">${ico('broadcast')}</div>
                 <div class="pcard-main">
                     <div class="pcard-name">${esc(p.name)}</div>
                 </div>
