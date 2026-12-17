@@ -3486,3 +3486,576 @@ body::after {
     .tab-btn .count { margin-left: 5px; }
     .tab-btn.active .count { margin-left: 0; }
 }
+
+/* ==========================================================================
+   v6 — глобальная адаптация и полировка макета
+   Единый верхний слой для браузерной компоновки всех плотных панелей.
+   ========================================================================== */
+
+/* Общая устойчивость к узкой ширине и длинным динамическим значениям. */
+html,
+body,
+.dashboard,
+.wrap,
+.tab-section,
+.black-card,
+.panel,
+.kpi,
+.stage-hero,
+.auth-shell {
+    min-width: 0;
+}
+
+body {
+    width: 100%;
+}
+
+img,
+svg {
+    max-width: 100%;
+}
+
+.wrap,
+.tab-section,
+.black-card,
+.panel,
+.kpi,
+.row-card,
+.session,
+.rec,
+.act,
+.w-panel,
+.head-row,
+.panel-head,
+.user-chip,
+.topbar-left,
+.topbar-right,
+.hero-top,
+.hero-controls,
+.watch-head,
+.watch-title,
+.watch-actions {
+    min-width: 0;
+}
+
+.black-card,
+.panel,
+.kpi,
+.row-card,
+.session,
+.rec,
+.stat-item,
+.metric,
+.w-kpi,
+.w-panel {
+    overflow-wrap: anywhere;
+}
+
+/* Шапка и навигация остаются липкими, но не создают горизонтального переполнения. */
+.topbar {
+    width: 100%;
+    height: auto;
+    min-height: var(--hdr-h);
+}
+
+.topbar-left,
+.topbar-right {
+    flex: 0 1 auto;
+}
+
+.topbar-left {
+    max-width: calc(100% - 260px);
+}
+
+.topbar-right {
+    justify-content: flex-end;
+}
+
+.nav-tabs {
+    width: auto;
+    max-width: calc(100% - 40px);
+    min-width: 0;
+}
+
+.wrap {
+    width: 100%;
+}
+
+/* Сетки и карточки не требуют фиксированной ширины от дочерних элементов. */
+.grid-2,
+.grid-3,
+.grid-parser,
+.dash-grid,
+.kpi-row,
+.stats-4,
+.metrics,
+.watch-grid,
+.stage-hero {
+    min-width: 0;
+}
+
+.grid-2 > *,
+.grid-3 > *,
+.grid-parser > *,
+.dash-grid > *,
+.kpi-row > *,
+.stats-4 > *,
+.metrics > *,
+.watch-grid > *,
+.stage-hero > *,
+.panel-wide {
+    min-width: 0;
+}
+
+.row-card {
+    max-width: 100%;
+}
+
+.row-main {
+    flex: 1 1 auto;
+    overflow-wrap: anywhere;
+}
+
+.row-actions {
+    max-width: 100%;
+}
+
+.head-tools,
+.hero-controls,
+.watch-actions,
+.ucard-actions,
+.tp-row,
+.user-chip {
+    max-width: 100%;
+}
+
+.input-field,
+.select-field,
+.out-area,
+.search-sm,
+.tp-input,
+.tp-color {
+    min-width: 0;
+}
+
+.out-area {
+    max-width: 100%;
+}
+
+.kv-row {
+    min-width: 0;
+}
+
+.kv-row .v,
+.prow-main,
+.prow-nums,
+.session-bar,
+.rec,
+.mini-row {
+    overflow-wrap: anywhere;
+}
+
+.session-list,
+.profile-list,
+.record-list,
+.activity-list,
+.list-box {
+    max-width: 100%;
+}
+
+/* Модальная карточка профиля имеет те же границы на всех размерах экрана. */
+#profileModal {
+    box-sizing: border-box;
+}
+
+#profileModal > .black-card {
+    width: min(620px, 100%);
+    max-height: calc(100vh - 48px);
+    overflow-y: auto;
+}
+
+/* Графики и подсказки не должны выходить за пределы карточки. */
+.chart {
+    max-width: 100%;
+}
+
+.chart .bar-wrap .tip {
+    max-width: calc(100vw - 40px);
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.spark {
+    max-width: 100%;
+}
+
+.toast-wrap {
+    max-width: calc(100vw - 24px);
+}
+
+.toast {
+    overflow-wrap: anywhere;
+}
+
+/* Лёгкая унификация состояний интерактивных элементов через GPU-свойства. */
+.btn,
+.tab-btn,
+.chip,
+.card,
+.stat,
+.metric,
+.kpi,
+.panel,
+.row-card,
+.session,
+.rec,
+.act,
+.user-chip,
+.tp-theme,
+.tp-btn,
+.auth-mode-btn,
+.theme-fab,
+input,
+select,
+textarea {
+    transition-property: opacity, transform, border-color, box-shadow, background-color, color;
+    transition-duration: 220ms;
+    transition-timing-function: var(--ease);
+}
+
+.btn:not(:disabled):hover,
+.theme-fab:hover,
+.user-chip:hover,
+.tp-theme:hover {
+    transform: translateY(-1px);
+}
+
+.metric:hover,
+.kpi:hover,
+.panel:hover,
+.row-card.clickable:hover,
+.session:hover,
+.rec:hover {
+    will-change: transform;
+}
+
+@media (max-width: 1180px) {
+    .topbar-left {
+        max-width: calc(100% - 220px);
+    }
+
+    .nav-tabs {
+        max-width: calc(100% - 28px);
+    }
+
+    .stage-hero {
+        grid-template-columns: minmax(0, 1fr) 220px;
+    }
+}
+
+@media (max-width: 960px) {
+    .topbar {
+        padding: 10px 14px;
+    }
+
+    .topbar-left {
+        max-width: calc(100% - 180px);
+    }
+
+    .nav-tabs {
+        max-width: calc(100% - 24px);
+        margin-left: 12px;
+        margin-right: 12px;
+    }
+
+    .wrap {
+        max-width: 100%;
+        padding-left: 12px;
+        padding-right: 12px;
+    }
+
+    .grid-parser,
+    .grid-2,
+    .grid-3,
+    .dash-grid,
+    .watch-grid,
+    .stage-hero {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .panel-wide {
+        grid-column: span 1;
+    }
+
+    .hero-side {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .card-sticky {
+        position: static;
+    }
+}
+
+@media (max-width: 720px) {
+    :root {
+        --hdr-h: 56px;
+    }
+
+    .topbar {
+        min-height: 56px;
+        gap: 8px;
+        padding: 8px 10px;
+    }
+
+    .topbar-left,
+    .topbar-right {
+        max-width: 50%;
+    }
+
+    .topbar-right {
+        min-width: 0;
+    }
+
+    .topbar .brand-sub,
+    .topbar .brand-name {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
+    .topbar .brand-name {
+        max-width: 108px;
+    }
+
+    .user-chip {
+        padding-right: 7px;
+    }
+
+    .wrap {
+        padding: 14px 10px 84px;
+    }
+
+    .pad {
+        padding: 14px;
+    }
+
+    .auth-wrapper {
+        min-height: 100svh;
+        padding: 12px;
+    }
+
+    .auth-shell {
+        max-height: none;
+        border-radius: var(--r-lg);
+    }
+
+    .auth-main {
+        padding: 22px 16px 24px;
+    }
+
+    .auth-main h1 {
+        font-size: 21px;
+    }
+
+    .auth-switch {
+        margin-bottom: 18px;
+    }
+
+    .grid-2,
+    .grid-3,
+    .grid-parser,
+    .dash-grid,
+    .kpi-row,
+    .stats-4,
+    .metrics,
+    .watch-grid,
+    .stage-hero,
+    .flow,
+    .hero-side {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .stage-hero {
+        padding: 18px 16px;
+        border-radius: var(--r-lg);
+    }
+
+    .hero-value {
+        font-size: clamp(38px, 16vw, 58px);
+    }
+
+    .hero-rings {
+        justify-content: flex-start;
+    }
+
+    .kpi,
+    .panel,
+    .stat-item,
+    .metric,
+    .w-kpi,
+    .w-panel {
+        border-radius: var(--r);
+    }
+
+    .row-card,
+    #mySessions .row-card {
+        align-items: flex-start;
+        flex-direction: column;
+        padding: 12px;
+    }
+
+    .row-actions,
+    .ucard-actions,
+    .head-tools {
+        width: 100%;
+        justify-content: flex-start;
+    }
+
+    .row-actions .btn,
+    .ucard-actions .btn {
+        flex: 1 1 auto;
+    }
+
+    .head-row,
+    .panel-head,
+    .watch-head,
+    .watch-actions,
+    .session-bar,
+    .prow-main,
+    .kv-row {
+        align-items: flex-start;
+        flex-wrap: wrap;
+    }
+
+    .watch-actions {
+        width: 100%;
+    }
+
+    .watch-actions .select-field,
+    .watch-actions .btn {
+        width: 100%;
+    }
+
+    .watch-kpis {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .w-ev {
+        grid-template-columns: 18px minmax(0, 1fr) auto;
+    }
+
+    .w-ev-time {
+        grid-column: 2;
+    }
+
+    .chart {
+        height: 150px;
+    }
+
+    .chart-x {
+        gap: 2px;
+    }
+
+    #profileModal {
+        padding: 10px;
+    }
+
+    #profileModal > .black-card {
+        max-height: calc(100vh - 20px);
+        margin: 0 auto;
+        padding: 16px;
+    }
+
+    .toast-wrap {
+        left: 12px;
+        right: 12px;
+        bottom: 12px;
+        max-width: none;
+    }
+
+    .toast {
+        width: 100%;
+        min-width: 0;
+        max-width: none;
+    }
+
+    .theme-panel {
+        left: 12px;
+        right: 12px;
+        bottom: 68px;
+        width: auto;
+        max-width: none;
+    }
+
+    .theme-fab {
+        right: 12px;
+        bottom: 12px;
+    }
+}
+
+@media (max-width: 420px) {
+    .topbar .brand-name {
+        max-width: 78px;
+        font-size: 13px;
+    }
+
+    .topbar .logo-box {
+        width: 34px;
+        height: 34px;
+    }
+
+    .user-chip .uid,
+    .user-chip .badge {
+        display: none;
+    }
+
+    .watch-kpis,
+    .kpi-row,
+    .stats-4,
+    .metrics {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .tp-themes {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .hero-rings {
+        gap: 6px;
+    }
+
+    .ring {
+        width: 68px;
+        height: 68px;
+    }
+
+    .ring-txt b {
+        font-size: 14px;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .metric:hover,
+    .kpi:hover,
+    .panel:hover,
+    .row-card.clickable:hover,
+    .session:hover,
+    .rec:hover,
+    .btn:not(:disabled):hover,
+    .theme-fab:hover,
+    .user-chip:hover,
+    .tp-theme:hover {
+        transform: none;
+    }
+
+    .metric,
+    .kpi,
+    .panel,
+    .session,
+    .ring,
+    .mini-row,
+    .rec,
+    .act {
+        will-change: auto;
+    }
+}
