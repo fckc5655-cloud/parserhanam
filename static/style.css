@@ -4059,3 +4059,171 @@ textarea {
         will-change: auto;
     }
 }
+/* ==========================================================================
+   v13 — White / Black: починка смещения меню, адаптив, новые иконки, анимации
+   ВСТАВИТЬ В САМЫЙ КОНЕЦ style.css (после блока "v6 — глобальная адаптация")
+   ========================================================================== */
+
+/* ---------- 0. Переменные: адаптивный отступ и иконки ---------- */
+:root {
+    /* отступ по краям сам подстраивается под ширину экрана: 10px → 24px */
+    --gutter: clamp(10px, 1.6vw + 4px, 24px);
+    --page-max: 1400px;
+
+    /* White list — «пользователь с галочкой» */
+    --ico-wl: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2'/%3E%3Ccircle cx='9' cy='7' r='4'/%3E%3Cpath d='m16 11 2 2 4-4'/%3E%3C/svg%3E");
+
+    /* Black list — «пользователь с крестиком» */
+    --ico-bl: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2'/%3E%3Ccircle cx='9' cy='7' r='4'/%3E%3Cpath d='m17 8 5 5'/%3E%3Cpath d='m22 8-5 5'/%3E%3C/svg%3E");
+}
+
+/* ---------- 1. Главная причина «кривизны» ----------
+   В первом блоке у .nav-tabs стояло position: sticky + top: var(--hdr-h).
+   Позже position заменили на relative, а top остался — и меню на десктопе
+   сдвигалось на 64px вниз, налезая на заголовок страницы.
+   На телефонах (≤860px) меню остаётся липким, как и раньше. */
+@media (min-width: 861px) {
+    .nav-tabs { top: auto; }
+}
+
+/* ---------- 2. Единая ширина: меню и контент выровнены по одной сетке ---------- */
+.wrap {
+    max-width: var(--page-max);
+    padding-left: var(--gutter);
+    padding-right: var(--gutter);
+}
+.nav-tabs {
+    width: calc(100% - 2 * var(--gutter));
+    max-width: calc(var(--page-max) - 2 * var(--gutter));
+    margin-left: auto;
+    margin-right: auto;
+}
+
+/* ---------- 3. Заголовок раздела не ломается на узких экранах ---------- */
+.page-head > :first-child { min-width: 0; flex: 1 1 260px; }
+.page-head .head-stats { flex-wrap: wrap; }
+
+/* ---------- 4. Карточки White / Black: сетка сама перестраивается ---------- */
+.grid-2:has(> .list-card),
+#tab-lists .grid-2 {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+    gap: clamp(10px, 1.4vw, 18px);
+}
+.list-card {
+    min-width: 0;
+    padding: clamp(14px, 1.6vw, 22px);
+}
+
+/* поле и кнопка «Добавить» одной высоты (раньше зелёная 40px, красная 34px) */
+.lc-add { align-items: stretch; }
+.lc-add .input-field,
+.lc-add input { height: 44px; }
+.lc-add .btn { height: 44px; padding: 0 18px; border-radius: 12px; }
+
+/* длинные ID не распирают карточку */
+.list-card .chip { max-width: 100%; min-width: 0; }
+.list-card .chip > :not(button) { min-width: 0; overflow-wrap: anywhere; }
+
+@media (max-width: 620px) {
+    .list-card { min-height: 0; }
+    .lc-add .btn { width: 100%; }
+}
+
+/* ---------- 5. Новые значки White / Black ----------
+   HTML не меняется: старый значок скрывается, рисуется новый (маска),
+   цвет берётся из currentColor — зелёный у White, красный у Black. */
+.wl-card .lc-ico :is(svg, i),
+.bl-card .lc-ico :is(svg, i),
+.wl-card :is(.chips-empty, .empty-state) :is(svg, i),
+.bl-card :is(.chips-empty, .empty-state) :is(svg, i) { display: none; }
+
+.wl-card .lc-ico::before,
+.bl-card .lc-ico::before {
+    content: '';
+    display: block;
+    width: 18px; height: 18px;
+    background: currentColor;
+    -webkit-mask-repeat: no-repeat; mask-repeat: no-repeat;
+    -webkit-mask-position: center; mask-position: center;
+    -webkit-mask-size: contain; mask-size: contain;
+    filter: drop-shadow(0 0 6px currentColor);
+}
+.wl-card .lc-ico::before { -webkit-mask-image: var(--ico-wl); mask-image: var(--ico-wl); }
+.bl-card .lc-ico::before { -webkit-mask-image: var(--ico-bl); mask-image: var(--ico-bl); }
+
+/* значок в пустом состоянии («список пуст») */
+.wl-card :is(.chips-empty, .empty-state)::before,
+.bl-card :is(.chips-empty, .empty-state)::before {
+    content: '';
+    display: block;
+    width: 22px; height: 22px;
+    -webkit-mask-repeat: no-repeat; mask-repeat: no-repeat;
+    -webkit-mask-position: center; mask-position: center;
+    -webkit-mask-size: contain; mask-size: contain;
+    animation: floaty 5s ease-in-out infinite;
+}
+.wl-card :is(.chips-empty, .empty-state)::before {
+    background: rgb(var(--ok-rgb) / .85);
+    -webkit-mask-image: var(--ico-wl); mask-image: var(--ico-wl);
+}
+.bl-card :is(.chips-empty, .empty-state)::before {
+    background: rgb(var(--bad-rgb) / .85);
+    -webkit-mask-image: var(--ico-bl); mask-image: var(--ico-bl);
+}
+
+/* ---------- 6. Выплывающие анимации ---------- */
+@keyframes wbFromLeft {
+    from { opacity: 0; transform: translate3d(-40px, 12px, 0) scale(.97); }
+    to   { opacity: 1; transform: none; }
+}
+@keyframes wbFromRight {
+    from { opacity: 0; transform: translate3d(40px, 12px, 0) scale(.97); }
+    to   { opacity: 1; transform: none; }
+}
+@keyframes wbFloatUp {
+    from { opacity: 0; transform: translate3d(0, 16px, 0); }
+    to   { opacity: 1; transform: none; }
+}
+@keyframes wbPop {
+    0%   { opacity: 0; transform: scale(.4) rotate(-18deg); }
+    60%  { opacity: 1; transform: scale(1.12) rotate(4deg); }
+    100% { opacity: 1; transform: none; }
+}
+
+/* заголовок раздела и счётчики «в белом / в чёрном» */
+.page-head > :first-child { animation: wbFloatUp .55s var(--ease-out, cubic-bezier(.22, 1, .36, 1)) backwards; }
+.page-head .hs { animation: wbFloatUp .55s var(--ease-out, cubic-bezier(.22, 1, .36, 1)) backwards; }
+.page-head .hs:nth-child(1) { animation-delay: .10s; }
+.page-head .hs:nth-child(2) { animation-delay: .18s; }
+.page-head .hs:nth-child(3) { animation-delay: .26s; }
+
+/* сами карточки: White выплывает слева, Black — справа */
+.list-card.wl-card { --t: .08s; animation: wbFromLeft  .75s var(--ease-out, cubic-bezier(.22, 1, .36, 1)) var(--t) backwards; }
+.list-card.bl-card { --t: .20s; animation: wbFromRight .75s var(--ease-out, cubic-bezier(.22, 1, .36, 1)) var(--t) backwards; }
+
+/* содержимое карточек выплывает по очереди (каскад) */
+.list-card .lc-head  { animation: wbFloatUp .55s var(--ease-out, cubic-bezier(.22, 1, .36, 1)) calc(var(--t) + .22s) backwards; }
+.list-card .lc-ico   { animation: wbPop .7s var(--ease-spring, cubic-bezier(.34, 1.56, .64, 1)) calc(var(--t) + .32s) backwards; }
+.list-card .lc-add   { animation: wbFloatUp .55s var(--ease-out, cubic-bezier(.22, 1, .36, 1)) calc(var(--t) + .34s) backwards; }
+.list-card .chips    { animation: wbFloatUp .55s var(--ease-out, cubic-bezier(.22, 1, .36, 1)) calc(var(--t) + .44s) backwards; }
+.list-card .lc-stats { animation: wbFloatUp .55s var(--ease-out, cubic-bezier(.22, 1, .36, 1)) calc(var(--t) + .54s) backwards; }
+
+/* живой отклик значка при наведении на карточку */
+.list-card .lc-ico { transition: transform .35s var(--ease-spring, cubic-bezier(.34, 1.56, .64, 1)), box-shadow .35s var(--ease, ease); }
+.list-card:hover .lc-ico { transform: rotate(-6deg) scale(1.07); }
+.wl-card:hover .lc-ico { box-shadow: 0 0 22px -4px rgb(var(--ok-rgb) / .7); }
+.bl-card:hover .lc-ico { box-shadow: 0 0 22px -4px rgb(var(--bad-rgb) / .7); }
+
+/* ---------- 7. Доступность: без анимаций, если пользователь так хочет ---------- */
+@media (prefers-reduced-motion: reduce) {
+    .page-head > :first-child,
+    .page-head .hs,
+    .list-card,
+    .list-card .lc-head,
+    .list-card .lc-ico,
+    .list-card .lc-add,
+    .list-card .chips,
+    .list-card .lc-stats,
+    .list-card :is(.chips-empty, .empty-state)::before { animation: none !important; }
+    .list-card:hover .lc-ico { transform: none; }
+}
