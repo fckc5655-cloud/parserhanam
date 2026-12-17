@@ -2882,7 +2882,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
         <div class="black-card pad list-card bl-card">
           <div class="lc-head">
-            <span class="lc-ico"><i data-ico="shieldX"></i></span>
+            <span class="lc-ico"><i data-ico="ban"></i></span>
             <div><b>Black List</b><span>помечаем отдельно</span></div>
           </div>
           <div class="lc-add">
@@ -3673,10 +3673,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (bs) bs.textContent = state.blacklist.length;
         document.getElementById('wlChips').innerHTML = state.whitelist.length
             ? state.whitelist.map((id, i) => `<div class="chip wl" style="--i:${i}"><span>${esc(id)}</span><button onclick="delListId('whitelist','${esc(id)}')" aria-label="Удалить">${ico('x')}</button></div>`).join('')
-            : `<div class="chips-empty">${ico('shieldCheck')}<span>Белый список пуст</span></div>`;
+            : `<div class="chips-empty">${ico('userPlus')}<span>Белый список пуст</span></div>`;
         document.getElementById('blChips').innerHTML = state.blacklist.length
             ? state.blacklist.map((id, i) => `<div class="chip bl" style="--i:${i}"><span>${esc(id)}</span><button onclick="delListId('blacklist','${esc(id)}')" aria-label="Удалить">${ico('x')}</button></div>`).join('')
-            : `<div class="chips-empty">${ico('shieldX')}<span>Чёрный список пуст</span></div>`;
+            : `<div class="chips-empty">${ico('userMinus')}<span>Чёрный список пуст</span></div>`;
 
         if (isAdmin) {
             const tokBox = document.getElementById('tokensList');
