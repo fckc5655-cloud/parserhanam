@@ -4064,6 +4064,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="icon" type="image/png" href="/static/logo-square.png?v=2">
+<link rel="stylesheet" href="/static/style.css?v=3">
 <link rel="stylesheet" href="/static/interface.css?v=6">
 <link rel="stylesheet" href="/static/motion.css?v=2">
 <script src="/static/icons.js?v=4"></script>
@@ -6448,6 +6449,15 @@ document.addEventListener('DOMContentLoaded', function () {
 async def static_files(filename: str):
     media = STATIC_FILES.get(filename)
     path = STATIC_DIR / filename
+    # на Vercel/Render папка static может лежать рядом с main.py, а не в BASE_DIR
+    if not path.exists():
+        for candidate in (
+            Path(__file__).resolve().parent / "static" / filename,
+            Path(os.getcwd()) / "static" / filename,
+        ):
+            if candidate.exists():
+                path = candidate
+                break
     if not media or not path.exists():
         raise HTTPException(status_code=404, detail="Not found")
     return FileResponse(path, media_type=media, headers={"Cache-Control": "public, max-age=300"})
