@@ -1747,12 +1747,44 @@ def _clean_discord_token(token: str) -> str:
     return clean.strip()
  
  
-def _discord_headers(token: str) -> Dict[str, str]:
+def _discord_super_properties() -> str:
+    """X-Super-Properties, как у настоящего веб-клиента. Без него Discord режет
+    запросы с 401/403 даже по живому токену и быстро его сжигает."""
+    import base64 as _b64
+    payload = {
+        "os": "Windows",
+        "browser": "Chrome",
+        "device": "",
+        "system_locale": "ru-RU",
+        "browser_user_agent": _DISCORD_USER_AGENT,
+        "browser_version": "131.0.0.0",
+        "os_version": "10",
+        "referrer": "",
+        "referring_domain": "",
+        "referrer_current": "",
+        "referring_domain_current": "",
+        "release_channel": "stable",
+        "client_build_number": 350000,
+        "client_event_source": None,
+    }
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    return _b64.b64encode(raw).decode("ascii")
+
+
+def _discord_headers(token: str, referer: str = "https://discord.com/channels/@me") -> Dict[str, str]:
     clean = _clean_discord_token(token)
     return {
         "Authorization": clean,
         "Content-Type": "application/json",
+        "Accept": "*/*",
+        "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
         "User-Agent": _DISCORD_USER_AGENT,
+        "X-Discord-Locale": "ru-RU",
+        "X-Discord-Timezone": "Europe/Berlin",
+        "X-Super-Properties": _discord_super_properties(),
+        "X-Debug-Options": "bugReporterEnabled",
+        "Referer": referer,
+        "Origin": "https://discord.com",
     }
  
  
