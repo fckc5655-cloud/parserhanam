@@ -87,6 +87,11 @@ DISCORD_API_BASE = "https://discord.com/api/v9"
 DISCORD_GATEWAY_URL = "wss://gateway.discord.gg/?v=9&encoding=json"
 # База для проверки токена и профиля аккаунта (антифрод смотрит, чем светится токен)
 DISCORD_ME_URL = "https://discord.com/api/v10/users/@me"
+# Один и тот же UA в REST и в identify: Discord сверяет их, иначе 4003 Not authenticated
+_DISCORD_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 
 # Параметры безопасности паролей и логинов
 PASSWORD_MIN_LEN = 8
@@ -1747,7 +1752,7 @@ def _discord_headers(token: str) -> Dict[str, str]:
     return {
         "Authorization": clean,
         "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        "User-Agent": _DISCORD_USER_AGENT,
     }
  
  
@@ -1964,24 +1969,43 @@ async def parse_stage_channel(
  
     gateway_error: Optional[str] = None
     events_seen: List[str] = []
- 
+    close_code: Optional[int] = None
+
+    # Реальные properties: Discord сверяет их с UA из REST-запросов.
+    # Заглушка ("os": "Windows") — самая частая причина 4003 Not authenticated.
+    identify_props = {
+        "os": "Windows",
+        "browser": "Chrome",
+        "device": "",
+        "system_locale": "ru-RU",
+        "browser_user_agent": _DISCORD_USER_AGENT,
+        "browser_version": "131.0.0.0",
+        "os_version": "10",
+        "referrer": "",
+        "referring_domain": "",
+        "release_channel": "stable",
+        "client_build_number": 350000,
+    }
+    if "is_bot" in clean_token or clean_token.startswith("Bot "):
+        identify_props = {}
+
     try:
         async with websockets.connect(
             DISCORD_GATEWAY_URL,
             max_size=None,
             open_timeout=15,
-            ping_interval=None
+            ping_interval=None,
         ) as ws:
             hello_raw = await asyncio.wait_for(ws.recv(), timeout=12)
             hello_data = json.loads(hello_raw)
             if hello_data.get("op") != 10:
                 raise ValueError("Некорректный HELLO от Discord Gateway.")
- 
+
             heartbeat_interval_ms = (hello_data.get("d") or {}).get("heartbeat_interval", 41250)
             heartbeat_sec = max(8.0, min(45.0, heartbeat_interval_ms / 1000.0))
             stop_hb = asyncio.Event()
             last_seq: Optional[int] = None
- 
+
             async def heartbeat_loop():
                 await asyncio.sleep(min(1.5, heartbeat_sec * 0.25))
                 while not stop_hb.is_set():
@@ -1993,39 +2017,40 @@ async def parse_stage_channel(
                         await asyncio.wait_for(stop_hb.wait(), timeout=heartbeat_sec)
                     except asyncio.TimeoutError:
                         continue
- 
+
             hb_task = asyncio.create_task(heartbeat_loop())
- 
+
             identify_payload = {
                 "op": 2,
                 "d": {
                     "token": clean_token,
-                    "properties": {
-                        "os": "Windows",
-                        "browser": "Chrome",
-                        "device": ""
-                    },
+                    "capabilities": 125,
+                    "properties": identify_props,
                     "presence": {
                         "status": "online",
                         "since": 0,
                         "activities": [],
-                        "afk": False
+                        "afk": False,
                     },
-                    "compress": False
-                }
+                    "compress": False,
+                },
             }
             await ws.send(json.dumps(identify_payload))
- 
+
             guild_found = False
             sub_sent = False
             sub_sent_at: Optional[float] = None
+            ready_at: Optional[float] = None
             members_requested_ids: set = set()
             last_voice_update_at: float = 0.0
             start_ts = time.time()
- 
+
             async def send_subscriptions(force: bool = False):
+                """op 14 — только ПОСЛЕ READY. Раньше — 4003/отказ сессии."""
                 nonlocal sub_sent, sub_sent_at
                 if sub_sent and not force:
+                    return
+                if ready_at is None and not force:
                     return
                 sub_sent = True
                 if sub_sent_at is None:
@@ -2038,25 +2063,12 @@ async def parse_stage_channel(
                             "typing": False,
                             "activities": False,
                             "threads": False,
-                            "guild_subscriptions": True
-                        }
+                            "guild_subscriptions": True,
+                        },
                     }))
                 except Exception:
                     pass
-                try:
-                    await ws.send(json.dumps({
-                        "op": 4,
-                        "d": {
-                            "guild_id": guild_id,
-                            "channel_id": stage_channel_id,
-                            "self_mute": True,
-                            "self_deaf": True,
-                            "self_video": False
-                        }
-                    }))
-                except Exception:
-                    pass
- 
+
             async def request_missing_members():
                 missing = [
                     uid for uid in voice_states_map
@@ -2071,58 +2083,63 @@ async def parse_stage_channel(
                             "d": {
                                 "guild_id": guild_id,
                                 "user_ids": batch,
-                                "presences": False
-                            }
+                                "presences": False,
+                            },
                         }))
                     except Exception:
                         pass
- 
+
             try:
                 while time.time() - start_ts < 14:
                     now = time.time()
-                    if not sub_sent and (now - start_ts >= 0.35):
-                        await send_subscriptions()
- 
+
                     try:
                         raw_msg = await asyncio.wait_for(ws.recv(), timeout=1.0)
                     except asyncio.TimeoutError:
-                        await request_missing_members()
-                        if sub_sent_at and (now - sub_sent_at >= 3.2):
-                            recent_activity = (last_voice_update_at > 0 and (now - last_voice_update_at) < 1.8)
-                            all_members_ready = all(
-                                (uid in members_map and "roles" in members_map[uid])
-                                for uid in voice_states_map
-                            )
-                            if not recent_activity and (not voice_states_map or all_members_ready or (now - sub_sent_at >= 6.0)):
-                                break
+                        # ждём READY; подписки и op 4 — только после него
+                        if ready_at is not None and not sub_sent:
+                            await send_subscriptions()
+                        if ready_at is not None:
+                            await request_missing_members()
+                            if sub_sent_at and (now - sub_sent_at >= 2.0):
+                                recent = (last_voice_update_at > 0 and (now - last_voice_update_at) < 1.5)
+                                all_ready = all(
+                                    (uid in members_map and "roles" in members_map[uid])
+                                    for uid in voice_states_map
+                                )
+                                if not recent and (not voice_states_map or all_ready):
+                                    break
                         continue
- 
+
                     payload = json.loads(raw_msg)
                     if payload.get("s") is not None:
                         last_seq = payload.get("s")
                     op = payload.get("op")
                     event_type = payload.get("t")
                     data = payload.get("d")
- 
+
                     if event_type and len(events_seen) < 12 and event_type not in events_seen:
                         events_seen.append(str(event_type))
                     if event_type and len(af_info["events"]) < 20 and event_type not in af_info["events"]:
                         af_info["events"].append(str(event_type))
- 
+
                     if op == 11:
                         continue
                     if op == 9:
+                        # Invalid Session: повторять identify бессмысленно и опасно
                         gateway_error = "Gateway отклонил сессию (Invalid Session op 9)."
                         af_info["gateway_denied"] = True
+                        close_code = 4003
                         break
                     if op == 7:
                         gateway_error = "Gateway запросил переподключение (Reconnect op 7)."
                         break
- 
+
                     if event_type == "READY" and isinstance(data, dict):
-                        if data.get("user_bot"):
+                        ready_at = time.time()
+                        user_obj = data.get("user") if isinstance(data.get("user"), dict) else {}
+                        if user_obj.get("bot"):
                             af_info["is_bot_token"] = True
-                        # Discord иногда требует пройти капчу/подтвердить личность
                         if data.get("required_action") or data.get("captcha_required"):
                             af_info["captcha"] = True
                         for g in data.get("guilds", []) or []:
@@ -2135,7 +2152,7 @@ async def parse_stage_channel(
                                     last_voice_update_at = time.time()
                         await send_subscriptions(force=True)
                         await request_missing_members()
- 
+
                     elif event_type == "GUILD_CREATE" and isinstance(data, dict):
                         if str(data.get("id") or "").strip() == guild_id:
                             guild_found = True
@@ -2144,9 +2161,8 @@ async def parse_stage_channel(
                             _extract_members(data, members_map)
                             if voice_states_map:
                                 last_voice_update_at = time.time()
-                            await send_subscriptions(force=True)
                             await request_missing_members()
- 
+
                     elif event_type == "VOICE_STATE_UPDATE" and isinstance(data, dict):
                         if str(data.get("guild_id") or "").strip() == guild_id:
                             guild_found = True
@@ -2160,55 +2176,68 @@ async def parse_stage_channel(
                                         m_obj["user"] = {"id": uid}
                                     _extract_members({"members": [m_obj]}, members_map)
                                 await request_missing_members()
- 
+
                     elif event_type == "GUILD_MEMBERS_CHUNK" and isinstance(data, dict):
                         if str(data.get("guild_id") or "").strip() == guild_id:
                             _extract_members(data, members_map)
- 
+
                     elif event_type == "GUILD_SYNC" and isinstance(data, dict):
                         if str(data.get("id") or "").strip() == guild_id:
                             _extract_members(data, members_map)
- 
+
                     elif event_type in ("STAGE_INSTANCE_CREATE", "STAGE_INSTANCE_UPDATE") and isinstance(data, dict):
                         if str(data.get("channel_id") or "").strip() == stage_channel_id and data.get("topic"):
                             topic_str = str(data.get("topic")).strip()
                             if topic_str and f"({topic_str})" not in channel_name:
                                 channel_name = f"{channel_name} ({topic_str})"
- 
-                    if sub_sent_at and (time.time() - sub_sent_at >= 3.2):
-                        recent_activity = (last_voice_update_at > 0 and (time.time() - last_voice_update_at) < 1.8)
-                        all_members_ready = all(
+
+                    if ready_at is not None and sub_sent_at and (time.time() - sub_sent_at >= 2.0):
+                        recent = (last_voice_update_at > 0 and (time.time() - last_voice_update_at) < 1.5)
+                        all_ready = all(
                             (uid in members_map and "roles" in members_map[uid])
                             for uid in voice_states_map
                         )
-                        if not recent_activity and (not voice_states_map or all_members_ready or (time.time() - sub_sent_at >= 6.0)):
+                        if not recent and (not voice_states_map or all_ready):
                             break
             finally:
-                if sub_sent:
-                    try:
-                        await ws.send(json.dumps({
-                            "op": 4,
-                            "d": {
-                                "guild_id": guild_id,
-                                "channel_id": None,
-                                "self_mute": True,
-                                "self_deaf": True,
-                                "self_video": False
-                            }
-                        }))
-                        await asyncio.sleep(0.15)
-                    except Exception:
-                        pass
                 stop_hb.set()
                 hb_task.cancel()
                 try:
                     await hb_task
                 except asyncio.CancelledError:
                     pass
- 
+
             if not guild_found and not voice_states_map and gateway_error:
                 raise ValueError(gateway_error)
- 
+            if ready_at is None and not voice_states_map:
+                # READY не пришёл — значит identify не принят
+                gateway_error = "Gateway не подтвердил сессию (нет READY) — токен не подходит для user-подключения."
+                af_info["gateway_denied"] = True
+                raise ValueError(gateway_error)
+
+    except websockets.exceptions.ConnectionClosed as e:
+        # код закрытия может лежать в разных местах в зависимости от версии websockets
+        code = (
+            getattr(e, "code", None)
+            or getattr(getattr(e, "rcvd", None), "code", None)
+            or getattr(getattr(e, "sent", None), "code", None)
+        )
+        if code in (None, 1006):
+            # 1006 — «соединение оборвалось»; настоящий код Discord обычно есть в тексте
+            for known in (4003, 4004, 4008, 4009):
+                if str(known) in str(e):
+                    code = known
+                    break
+        close_code = code or close_code
+        if close_code in (4003, 4004):
+            af_info["gateway_denied"] = True
+            af_info["error_code"] = close_code
+            raise ValueError(
+                "Discord закрыл Gateway с кодом 4003 (Not authenticated): "
+                "токен не подходит для user-подключения. Возьми токен из веб-клиента Discord "
+                "в браузере и не используй его одновременно в другом месте."
+            )
+        raise ValueError(f"Ошибка WebSocket-подключения к Discord Gateway: {e} (код {close_code})")
     except websockets.exceptions.WebSocketException as e:
         raise ValueError(f"Ошибка WebSocket-подключения к Discord Gateway: {e}")
  
