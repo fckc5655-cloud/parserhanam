@@ -4066,9 +4066,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <link rel="icon" type="image/png" href="/static/logo-square.png?v=2">
 <link rel="stylesheet" href="/static/interface.css?v=6">
 <link rel="stylesheet" href="/static/motion.css?v=2">
-<link rel="stylesheet" href="/static/motion.css?v=1">
 <script src="/static/icons.js?v=4"></script>
 <script src="/static/theme.js?v=4"></script>
+<script>
+/* Пока иконки не подхватились, в разметке стоят span[data-ico] без SVG.
+   Как только icons.js готов — дорисовываем всё, что осталось пустым. */
+document.addEventListener('DOMContentLoaded', function () {
+    if (typeof window.PIcon !== 'function') { return; }
+    document.querySelectorAll('.ico[data-ico]:empty').forEach(function (el) {
+        var name = el.getAttribute('data-ico');
+        var html = window.PIcon(name, el.className);
+        if (html) { el.innerHTML = html; }
+    });
+});
+</script>
 <script>window.PIcon = (window.PIcon || function (n, c) { return '<span class="' + (c || 'ico') + '" data-ico="' + n + '"></span>'; });</script>
 </head>
 
