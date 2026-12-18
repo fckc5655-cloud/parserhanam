@@ -84,7 +84,8 @@ SESSION_TTL_SECONDS = 86400 * 7
 SESSION_TOUCH_SECONDS = 60
 
 DISCORD_API_BASE = "https://discord.com/api/v9"
-DISCORD_GATEWAY_URL = "wss://gateway.discord.gg/?v=9&encoding=json"
+# v10: v9 Discord закрывает для user-аккаунтов, из-за чего прилетает 4004
+DISCORD_GATEWAY_URL = "wss://gateway.discord.gg/?v=10&encoding=json"
 # База для проверки токена и профиля аккаунта (антифрод смотрит, чем светится токен)
 DISCORD_ME_URL = "https://discord.com/api/v10/users/@me"
 # Один и тот же UA в REST и в identify: Discord сверяет их, иначе 4003 Not authenticated
@@ -2261,6 +2262,14 @@ async def parse_stage_channel(
                     code = known
                     break
         close_code = code or close_code
+        if close_code == 4004:
+            af_info["gateway_denied"] = True
+            af_info["error_code"] = 4004
+            raise ValueError(
+                "Discord закрыл Gateway с кодом 4004 (Authentication failed): "
+                "для user-аккаунтов нужен gateway v10 — обновление уже в коде, "
+                "перезапусти сервер и повтори."
+            )
         if close_code in (4003, 4004):
             af_info["gateway_denied"] = True
             af_info["error_code"] = close_code
