@@ -1080,43 +1080,50 @@ async def check_discord_token(token: str) -> Dict[str, Any]:
             return {"valid": False, "error": f"HTTP {resp.status}: Недействительный токен"}
 
 # >>> НОВАЯ ФУНКЦИЯ: АВТОРИЗАЦИЯ ПО EMAIL/ПАРОЛЮ ДЛЯ ПОЛУЧЕНИЯ ТОКЕНА <<<
-async def discord_login_via_creds(email: str, password: str, mfa_code: Optional[str] = None, mfa_ticket: Optional[str] = None) -> Dict[str, Any]:
-    headers = {
-        "Content-Type": "application/json", "User-Agent": _DISCORD_USER_AGENT,
-        "X-Super-Properties": _discord_super_properties(), "Origin": "https://discord.com",
-        "Referer": "https://discord.com/login",
-    }
-    
-    # Шаг 1: Попытка входа по логину/паролю
-    if not mfa_ticket:
-        payload = {
-            "login": email.strip().lower(), "password": password, "undelete": False,
-            "login_source": None, "gift_code_sku_id": None,
-        }
-        # Имитация человеческой задержки перед запросом
-        await asyncio.sleep(0.8)
+async def check_discord_token(token: str) -> Dict[str, Any]:
+    """Проверка токена Discord с безопасной обработкой всех ошибок."""
+    try:
+        clean_token = _clean_discord_token(token)
+        if not clean_token:
+            return {"valid": False, "error": "Пустой токен"}
+        
+        headers = _discord_headers(clean_token)
+        
         async with aiohttp.ClientSession() as session:
-            async with session.post(f"{DISCORD_API_BASE}/auth/login", json=payload, headers=headers, timeout=15) as resp:
-                data = await resp.json()
+            async with session.get(
+                f"{DISCORD_API_BASE}/users/@me",
+                headers=headers,
+                timeout=15
+            ) as resp:
                 if resp.status == 200:
-                    token = data.get("token")
-                    if not token: return {"valid": False, "error": "Токен не получен от Discord"}
-                    check = await check_discord_token(token)
-                    if check["valid"]: return {"valid": True, "token": token, "user_id": check["user_id"], "username": check["username"]}
-                    return {"valid": False, "error": check.get("error", "Токен не прошёл проверку")}
-                elif resp.status == 400:
-                    if data.get("mfa"):
-                        return {"valid": False, "mfa_required": True, "ticket": data.get("ticket"), "error": "Требуется код двухфакторной аутентификации (2FA)"}
-                    if data.get("errors", {}).get("login", {}).get("_errors"):
-                        errs = data["errors"]["login"]["_errors"]
-                        msg = errs[0].get("message", "Неверный email или пароль") if errs else "Неверный email или пароль"
-                        return {"valid": False, "error": msg}
-                    return {"valid": False, "error": f"Discord вернул ошибку: {data.get('message', '400')}"}
+                    user_data = await resp.json()
+                    display = user_data.get("global_name") or user_data.get("username") or "Unknown"
+                    tag = user_data.get("username", "")
+                    return {
+                        "valid": True,
+                        "user_id": str(user_data.get("id")),
+                        "username": f"{display} (@{tag})" if display != tag else tag
+                    }
+                elif resp.status == 401:
+                    return {"valid": False, "error": "Токен недействителен (401 Unauthorized)"}
+                elif resp.status == 403:
+                    return {"valid": False, "error": "Доступ запрещён (403 Forbidden)"}
                 elif resp.status == 429:
-                    retry = data.get("retry_after", 60)
-                    return {"valid": False, "error": f"Discord ограничил запросы. Подождите {int(retry)} сек."}
+                    try:
+                        data = await resp.json()
+                        retry = data.get("retry_after", 60)
+                        return {"valid": False, "error": f"Rate limit. Подождите {int(retry)} сек."}
+                    except:
+                        return {"valid": False, "error": "Rate limit от Discord"}
                 else:
-                    return {"valid": False, "error": f"Ошибка Discord: HTTP {resp.status}"}
+                    return {"valid": False, "error": f"HTTP {resp.status}: Недействительный токен"}
+                    
+    except asyncio.TimeoutError:
+        return {"valid": False, "error": "Превышено время ожидания ответа от Discord"}
+    except aiohttp.ClientError as e:
+        return {"valid": False, "error": f"Ошибка сети: {str(e)}"}
+    except Exception as e:
+        return {"valid": False, "error": f"Неожиданная ошибка: {str(e)}"}
     
     # Шаг 2: Если есть 2FA, отправляем код
     else:
