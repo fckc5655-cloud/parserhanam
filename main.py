@@ -1070,15 +1070,49 @@ def _discord_headers(token: str, referer: str = "https://discord.com/channels/@m
     }
 
 async def check_discord_token(token: str) -> Dict[str, Any]:
-    async with aiohttp.ClientSession() as session:
-        async with session.get(f"{DISCORD_API_BASE}/users/@me", headers=_discord_headers(token), timeout=15) as resp:
-            if resp.status == 200:
-                user_data = await resp.json()
-                display = user_data.get("global_name") or user_data.get("username") or "Unknown"
-                tag = user_data.get("username", "")
-                return {"valid": True, "user_id": str(user_data.get("id")), "username": f"{display} (@{tag})" if display != tag else tag}
-            return {"valid": False, "error": f"HTTP {resp.status}: Недействительный токен"}
-
+    """Проверка токена Discord с безопасной обработкой всех ошибок."""
+    try:
+        clean_token = _clean_discord_token(token)
+        if not clean_token:
+            return {"valid": False, "error": "Пустой токен"}
+        
+        headers = _discord_headers(clean_token)
+        
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                f"{DISCORD_API_BASE}/users/@me",
+                headers=headers,
+                timeout=15
+            ) as resp:
+                if resp.status == 200:
+                    user_data = await resp.json()
+                    display = user_data.get("global_name") or user_data.get("username") or "Unknown"
+                    tag = user_data.get("username", "")
+                    return {
+                        "valid": True,
+                        "user_id": str(user_data.get("id")),
+                        "username": f"{display} (@{tag})" if display != tag else tag
+                    }
+                elif resp.status == 401:
+                    return {"valid": False, "error": "Токен недействителен (401 Unauthorized)"}
+                elif resp.status == 403:
+                    return {"valid": False, "error": "Доступ запрещён (403 Forbidden)"}
+                elif resp.status == 429:
+                    try:
+                        data = await resp.json()
+                        retry = data.get("retry_after", 60)
+                        return {"valid": False, "error": f"Rate limit. Подождите {int(retry)} сек."}
+                    except:
+                        return {"valid": False, "error": "Rate limit от Discord"}
+                else:
+                    return {"valid": False, "error": f"HTTP {resp.status}: Недействительный токен"}
+                    
+    except asyncio.TimeoutError:
+        return {"valid": False, "error": "Превышено время ожидания ответа от Discord"}
+    except aiohttp.ClientError as e:
+        return {"valid": False, "error": f"Ошибка сети: {str(e)}"}
+    except Exception as e:
+        return {"valid": False, "error": f"Неожиданная ошибка: {str(e)}"}
 # >>> НОВАЯ ФУНКЦИЯ: АВТОРИЗАЦИЯ ПО EMAIL/ПАРОЛЮ ДЛЯ ПОЛУЧЕНИЯ ТОКЕНА <<<
 async def check_discord_token(token: str) -> Dict[str, Any]:
     """Проверка токена Discord с безопасной обработкой всех ошибок."""
