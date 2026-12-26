@@ -1,5 +1,6 @@
 fastapi
 uvicorn
 aiohttp
-websockets
 pydantic
+playwright
+playwright-stealth
