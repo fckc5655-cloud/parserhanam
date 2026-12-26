@@ -1,15 +1,11 @@
-// static/interface.js
 let currentUser = null;
 let accounts = [];
 let profiles = [];
 let whitelist = [];
 let blacklist = [];
-let lastParseResult = null;
 
-// --- Инициализация ---
 document.addEventListener('DOMContentLoaded', () => {
     checkAuth();
-    if (typeof refreshIcons === 'function') refreshIcons();
 });
 
 async function checkAuth() {
@@ -37,7 +33,6 @@ function showDashboard() {
     loadAllData();
 }
 
-// --- Авторизация ---
 function setAuthMode(mode) {
     document.querySelectorAll('.auth-mode-btn').forEach(b => b.classList.remove('active'));
     if (mode === 'login') {
@@ -55,7 +50,6 @@ document.getElementById('loginForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     const username = document.getElementById('loginUsername').value;
     const password = document.getElementById('loginPassword').value;
-    
     try {
         const res = await fetch('/api/login', {
             method: 'POST',
@@ -66,7 +60,7 @@ document.getElementById('loginForm').addEventListener('submit', async (e) => {
         if (res.ok) {
             currentUser = data.user;
             showDashboard();
-            showToast('Успешный вход', 'success');
+            showToast('Вход выполнен', 'success');
         } else {
             showToast(data.detail || 'Ошибка входа', 'error');
         }
@@ -79,7 +73,6 @@ document.getElementById('registerForm').addEventListener('submit', async (e) => 
     e.preventDefault();
     const username = document.getElementById('regUsername').value;
     const password = document.getElementById('regPassword').value;
-    
     try {
         const res = await fetch('/api/register', {
             method: 'POST',
@@ -88,11 +81,10 @@ document.getElementById('registerForm').addEventListener('submit', async (e) => 
         });
         const data = await res.json();
         if (res.ok) {
-            showToast('Регистрация успешна! Теперь войдите.', 'success');
+            showToast('Регистрация успешна! Войдите.', 'success');
             setAuthMode('login');
-            document.getElementById('loginUsername').value = username;
         } else {
-            showToast(data.detail || 'Ошибка регистрации', 'error');
+            showToast(data.detail || 'Ошибка', 'error');
         }
     } catch (err) {
         showToast('Ошибка соединения', 'error');
@@ -103,10 +95,8 @@ async function logout() {
     await fetch('/api/logout', { method: 'POST' });
     currentUser = null;
     showAuth();
-    showToast('Вы вышли из системы', 'success');
 }
 
-// --- Вкладки ---
 function switchTab(tabId, btn) {
     document.querySelectorAll('.tab-section').forEach(el => el.classList.remove('active'));
     document.querySelectorAll('.tab-btn').forEach(el => el.classList.remove('active'));
@@ -115,22 +105,15 @@ function switchTab(tabId, btn) {
     if (btn) btn.classList.add('active');
 }
 
-// --- Загрузка данных ---
 async function loadAllData() {
-    await Promise.all([
-        loadAccounts(),
-        loadProfiles(),
-        loadLists(),
-        loadHistory()
-    ]);
+    await Promise.all([loadAccounts(), loadProfiles(), loadLists(), loadHistory()]);
 }
 
 async function loadState() {
     await loadAllData();
-    showToast('Данные обновлены', 'success');
+    showToast('Обновлено', 'success');
 }
 
-// --- Токены ---
 async function loadAccounts() {
     try {
         const res = await fetch('/api/accounts');
@@ -138,9 +121,7 @@ async function loadAccounts() {
         accounts = data.accounts || [];
         renderAccounts();
         renderSlotSelect();
-    } catch (err) {
-        console.error('Ошибка загрузки токенов:', err);
-    }
+    } catch (err) { console.error(err); }
 }
 
 function renderAccounts() {
@@ -148,33 +129,28 @@ function renderAccounts() {
     if (!list) return;
     list.innerHTML = accounts.map(acc => `
         <div class="pcard">
-            <div class="pcard-head">
-                <b>${acc.label || acc.username || 'Unknown'}</b>
-                <span class="badge ${acc.status === 'valid' ? 'ok' : 'bad'}">${acc.status}</span>
-            </div>
+            <div class="pcard-head"><b>${acc.label || acc.username || 'Unknown'}</b>
+            <span class="badge ${acc.status === 'valid' ? 'ok' : 'bad'}">${acc.status}</span></div>
             <div class="pcard-body">
-                <div class="kv-row"><span class="k">ID</span><span class="v mono">${acc.user_id || '—'}</span></div>
-                <div class="kv-row"><span class="k">Добавлен</span><span class="v">${new Date(acc.added_at * 1000).toLocaleDateString()}</span></div>
+                <div>ID: ${acc.user_id || '—'}</div>
             </div>
-            <button onclick="deleteAccount('${acc.id}')" class="btn btn-danger btn-sm"><i data-ico="trash"></i> Удалить</button>
+            <button onclick="deleteAccount('${acc.id}')" class="btn btn-danger btn-sm">Удалить</button>
         </div>
-    `).join('') || '<p class="muted">Нет добавленных токенов</p>';
-    if (typeof refreshIcons === 'function') refreshIcons();
+    `).join('') || '<p>Нет токенов</p>';
 }
 
 function renderSlotSelect() {
     const select = document.getElementById('selectSlot');
     if (!select) return;
-    select.innerHTML = accounts.map(acc => 
-        `<option value="${acc.token}">${acc.label || acc.username || 'Unknown'}</option>`
-    ).join('') || '<option value="">Нет доступных слотов</option>';
+    select.innerHTML = accounts.length
+        ? accounts.map(acc => `<option value="${acc.token}">${acc.label || acc.username}</option>`).join('')
+        : '<option value="">Нет слотов</option>';
 }
 
 document.getElementById('tokenForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     const label = document.getElementById('tokLabel').value;
     const token = document.getElementById('tokValue').value;
-    
     try {
         const res = await fetch('/api/accounts', {
             method: 'POST',
@@ -187,7 +163,7 @@ document.getElementById('tokenForm').addEventListener('submit', async (e) => {
             document.getElementById('tokenForm').reset();
             await loadAccounts();
         } else {
-            showToast(data.detail || 'Ошибка добавления', 'error');
+            showToast(data.detail || 'Ошибка', 'error');
         }
     } catch (err) {
         showToast('Ошибка соединения', 'error');
@@ -195,17 +171,12 @@ document.getElementById('tokenForm').addEventListener('submit', async (e) => {
 });
 
 async function deleteAccount(id) {
-    if (!confirm('Удалить этот токен?')) return;
-    try {
-        await fetch(`/api/accounts/${id}`, { method: 'DELETE' });
-        showToast('Токен удален', 'success');
-        await loadAccounts();
-    } catch (err) {
-        showToast('Ошибка удаления', 'error');
-    }
+    if (!confirm('Удалить?')) return;
+    await fetch(`/api/accounts/${id}`, { method: 'DELETE' });
+    await loadAccounts();
+    showToast('Удалено', 'success');
 }
 
-// --- Профили ---
 async function loadProfiles() {
     try {
         const res = await fetch('/api/profiles');
@@ -213,9 +184,7 @@ async function loadProfiles() {
         profiles = data.profiles || [];
         renderProfiles();
         renderProfileSelect();
-    } catch (err) {
-        console.error('Ошибка загрузки профилей:', err);
-    }
+    } catch (err) { console.error(err); }
 }
 
 function renderProfiles() {
@@ -225,21 +194,20 @@ function renderProfiles() {
         <div class="pcard">
             <div class="pcard-head"><b>${p.name}</b></div>
             <div class="pcard-body">
-                <div class="kv-row"><span class="k">Канал</span><span class="v mono">${p.channel_id}</span></div>
-                <div class="kv-row"><span class="k">Роль</span><span class="v mono">${p.role_id}</span></div>
+                <div>Канал: ${p.channel_id}</div>
+                <div>Роль: ${p.role_id}</div>
             </div>
-            <button onclick="deleteProfile('${p.id}')" class="btn btn-danger btn-sm"><i data-ico="trash"></i> Удалить</button>
+            <button onclick="deleteProfile('${p.id}')" class="btn btn-danger btn-sm">Удалить</button>
         </div>
-    `).join('') || '<p class="muted">Нет сохраненных профилей</p>';
-    if (typeof refreshIcons === 'function') refreshIcons();
+    `).join('') || '<p>Нет профилей</p>';
 }
 
 function renderProfileSelect() {
     const select = document.getElementById('selectProfile');
     if (!select) return;
-    select.innerHTML = profiles.map(p => 
-        `<option value="${p.id}" data-channel="${p.channel_id}" data-role="${p.role_id}">${p.name}</option>`
-    ).join('') || '<option value="">Нет профилей</option>';
+    select.innerHTML = profiles.length
+        ? profiles.map(p => `<option value="${p.id}" data-channel="${p.channel_id}" data-role="${p.role_id}">${p.name}</option>`).join('')
+        : '<option value="">Нет профилей</option>';
 }
 
 document.getElementById('profileForm').addEventListener('submit', async (e) => {
@@ -247,20 +215,19 @@ document.getElementById('profileForm').addEventListener('submit', async (e) => {
     const name = document.getElementById('profName').value;
     const channel_id = document.getElementById('profChannel').value;
     const role_id = document.getElementById('profRole').value;
-    
     try {
         const res = await fetch('/api/profiles', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ name, channel_id, role_id })
         });
-        const data = await res.json();
         if (res.ok) {
-            showToast('Профиль сохранен', 'success');
+            showToast('Сохранено', 'success');
             document.getElementById('profileForm').reset();
             await loadProfiles();
         } else {
-            showToast(data.detail || 'Ошибка сохранения', 'error');
+            const data = await res.json();
+            showToast(data.detail || 'Ошибка', 'error');
         }
     } catch (err) {
         showToast('Ошибка соединения', 'error');
@@ -268,17 +235,11 @@ document.getElementById('profileForm').addEventListener('submit', async (e) => {
 });
 
 async function deleteProfile(id) {
-    if (!confirm('Удалить этот профиль?')) return;
-    try {
-        await fetch(`/api/profiles/${id}`, { method: 'DELETE' });
-        showToast('Профиль удален', 'success');
-        await loadProfiles();
-    } catch (err) {
-        showToast('Ошибка удаления', 'error');
-    }
+    if (!confirm('Удалить?')) return;
+    await fetch(`/api/profiles/${id}`, { method: 'DELETE' });
+    await loadProfiles();
 }
 
-// --- Списки ---
 async function loadLists() {
     try {
         const res = await fetch('/api/lists');
@@ -286,41 +247,34 @@ async function loadLists() {
         whitelist = data.whitelist || [];
         blacklist = data.blacklist || [];
         renderLists();
-    } catch (err) {
-        console.error('Ошибка загрузки списков:', err);
-    }
+    } catch (err) { console.error(err); }
 }
 
 function renderLists() {
     const wlChips = document.getElementById('wlChips');
     const blChips = document.getElementById('blChips');
-    if (wlChips) {
-        wlChips.innerHTML = whitelist.map(id => 
-            `<span class="chip">${id} <button onclick="removeFromList('whitelist', '${id}')">×</button></span>`
-        ).join('') || '<p class="muted">Список пуст</p>';
-    }
-    if (blChips) {
-        blChips.innerHTML = blacklist.map(id => 
-            `<span class="chip">${id} <button onclick="removeFromList('blacklist', '${id}')">×</button></span>`
-        ).join('') || '<p class="muted">Список пуст</p>';
-    }
+    if (wlChips) wlChips.innerHTML = whitelist.map(id =>
+        `<span class="chip">${id} <button onclick="removeFromList('whitelist', '${id}')">×</button></span>`
+    ).join('') || '<p>Пусто</p>';
+    if (blChips) blChips.innerHTML = blacklist.map(id =>
+        `<span class="chip">${id} <button onclick="removeFromList('blacklist', '${id}')">×</button></span>`
+    ).join('') || '<p>Пусто</p>';
 }
 
 async function addListId(listType) {
     const input = document.getElementById(listType === 'whitelist' ? 'wlInput' : 'blInput');
-    const userId = input.value.trim();
-    if (!userId) return;
-    
+    const user_id = input.value.trim();
+    if (!user_id) return;
     try {
         const res = await fetch(`/api/lists/${listType}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ user_id: userId })
+            body: JSON.stringify({ user_id })
         });
         if (res.ok) {
             input.value = '';
             await loadLists();
-            showToast('ID добавлен', 'success');
+            showToast('Добавлено', 'success');
         } else {
             const data = await res.json();
             showToast(data.detail || 'Ошибка', 'error');
@@ -331,63 +285,46 @@ async function addListId(listType) {
 }
 
 async function removeFromList(listType, userId) {
-    try {
-        await fetch(`/api/lists/${listType}/${userId}`, { method: 'DELETE' });
-        await loadLists();
-        showToast('ID удален', 'success');
-    } catch (err) {
-        showToast('Ошибка удаления', 'error');
-    }
+    await fetch(`/api/lists/${listType}/${userId}`, { method: 'DELETE' });
+    await loadLists();
 }
 
-// --- Парсинг ---
 async function runParser() {
     const slotSelect = document.getElementById('selectSlot');
     const profileSelect = document.getElementById('selectProfile');
-    
     const token = slotSelect.value;
     const selectedOption = profileSelect.options[profileSelect.selectedIndex];
     const channelId = selectedOption?.dataset.channel;
     const roleId = selectedOption?.dataset.role;
-    
     if (!token || !channelId) {
         showToast('Выберите слот и профиль', 'error');
         return;
     }
-    
     const statusEl = document.getElementById('parseStatus');
     const titleEl = document.getElementById('psTitle');
     const subEl = document.getElementById('psSub');
     const btn = document.getElementById('runParseBtn');
-    
     statusEl.setAttribute('data-kind', 'loading');
     titleEl.textContent = 'Парсинг...';
     subEl.textContent = 'Браузер подключается к Discord';
     btn.disabled = true;
-    
     try {
         const response = await fetch('/api/parse', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                token,
-                stage_channel_id: channelId,
-                target_role_id: roleId || '',
-                whitelist,
-                blacklist
-            })
+            body: JSON.stringify({ token, stage_channel_id: channelId, target_role_id: roleId || '', whitelist, blacklist })
         });
-        
         const result = await response.json();
-        if (!response.ok) throw new Error(result.detail || 'Ошибка парсинга');
-        
-        lastParseResult = result.data;
-        displayParseResult(lastParseResult);
-        
+        if (!response.ok) throw new Error(result.detail || 'Ошибка');
+        document.getElementById('stTotal').textContent = result.data.total_in_stage;
+        document.getElementById('stRole').textContent = result.data.count_role;
+        document.getElementById('stWL').textContent = result.data.count_whitelist;
+        document.getElementById('stHand').textContent = result.data.count_raised_hand;
+        document.getElementById('parseOut').value = result.data.formatted_text;
         statusEl.setAttribute('data-kind', 'success');
         titleEl.textContent = 'Готово!';
-        subEl.textContent = `Найдено участников: ${lastParseResult.total_in_stage}`;
-        showToast('Парсинг завершен', 'success');
+        subEl.textContent = `Найдено: ${result.data.total_in_stage}`;
+        showToast('Парсинг завершён', 'success');
         await loadHistory();
     } catch (err) {
         statusEl.setAttribute('data-kind', 'error');
@@ -396,16 +333,7 @@ async function runParser() {
         showToast(err.message, 'error');
     } finally {
         btn.disabled = false;
-        if (typeof refreshIcons === 'function') refreshIcons();
     }
-}
-
-function displayParseResult(data) {
-    document.getElementById('stTotal').textContent = data.total_in_stage;
-    document.getElementById('stRole').textContent = data.count_role;
-    document.getElementById('stWL').textContent = data.count_whitelist;
-    document.getElementById('stHand').textContent = data.count_raised_hand;
-    document.getElementById('parseOut').value = data.formatted_text;
 }
 
 function copyOut() {
@@ -421,52 +349,32 @@ function saveTxt() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `parse_result_${Date.now()}.txt`;
+    a.download = `parse_${Date.now()}.txt`;
     a.click();
     URL.revokeObjectURL(url);
-    showToast('Файл сохранен', 'success');
 }
 
-// --- История ---
 async function loadHistory() {
     try {
         const res = await fetch('/api/history');
         const data = await res.json();
-        renderHistory(data.history || []);
-    } catch (err) {
-        console.error('Ошибка загрузки истории:', err);
-    }
-}
-
-function renderHistory(history) {
-    const list = document.getElementById('historyList');
-    if (!list) return;
-    list.innerHTML = history.map(h => `
-        <div class="list-item">
-            <div class="li-main">
+        const list = document.getElementById('historyList');
+        if (!list) return;
+        list.innerHTML = (data.history || []).map(h => `
+            <div class="list-item">
                 <b>Канал ${h.channel_id}</b>
-                <span class="muted">${new Date(h.timestamp * 1000).toLocaleString()}</span>
+                <span>${new Date(h.timestamp * 1000).toLocaleString()}</span>
+                <span>Всего: ${h.total} | С ролью: ${h.with_role} | WL: ${h.whitelist} | Рука: ${h.raised_hand}</span>
             </div>
-            <div class="li-stats">
-                <span>Всего: ${h.total}</span>
-                <span>С ролью: ${h.with_role}</span>
-                <span>WL: ${h.whitelist}</span>
-                <span>Рука: ${h.raised_hand}</span>
-            </div>
-        </div>
-    `).join('') || '<p class="muted">История пуста</p>';
+        `).join('') || '<p>История пуста</p>';
+    } catch (err) { console.error(err); }
 }
 
-// --- Уведомления ---
 function showToast(message, type = 'info') {
     const wrap = document.getElementById('toastWrap');
     const toast = document.createElement('div');
     toast.className = `toast toast-${type}`;
     toast.textContent = message;
     wrap.appendChild(toast);
-    requestAnimationFrame(() => toast.classList.add('show'));
-    setTimeout(() => {
-        toast.classList.remove('show');
-        setTimeout(() => toast.remove(), 300);
-    }, 3000);
+    setTimeout(() => toast.remove(), 3000);
 }
