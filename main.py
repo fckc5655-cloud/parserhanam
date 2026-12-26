@@ -1,8 +1,4 @@
-"""
-PARSER — панель управления (Playwright версия)
-"""
 import os
-import sys
 import json
 import time
 import hashlib
@@ -14,33 +10,20 @@ from typing import Any, Dict, List, Optional
 from fastapi import FastAPI, Request, HTTPException, Response, Depends, Cookie
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
-import asyncio
-import aiohttp
 from playwright.async_api import async_playwright
 
+# ВАЖНО: app объявлен здесь, на самом верхнем уровне, без отступов
+app = FastAPI(title="Parser")
+
 BASE_DIR = Path(__file__).resolve().parent
-if str(BASE_DIR) not in sys.path:
-    sys.path.insert(0, str(BASE_DIR))
+DATA_FILE = BASE_DIR / "data.json"
+STATIC_DIR = BASE_DIR / "static"
 
-def _resolve_storage_dir() -> Path:
-    if os.environ.get("VERCEL") or os.environ.get("RENDER"):
-        tmp_dir = Path("/tmp")
-        if tmp_dir.exists():
-            return tmp_dir
-    return BASE_DIR
-
-STORAGE_DIR = _resolve_storage_dir()
-DATA_FILE = STORAGE_DIR / "data.json"
-
-# ============================================================================
-# КОНФИГУРАЦИЯ
-# ============================================================================
 ADMIN_USERNAME = os.environ.get("PARSER_ADMIN_LOGIN", "eurobass")
 ADMIN_PASSWORD = os.environ.get("PARSER_ADMIN_PASSWORD", "sosal")
 SESSION_COOKIE_NAME = "parser_session"
 SESSION_TTL_SECONDS = 86400 * 7
 
-STATIC_DIR = BASE_DIR / "static"
 STATIC_FILES = {
     "logo-square.png": "image/png",
     "logo.png": "image/png",
@@ -52,12 +35,6 @@ STATIC_FILES = {
     "interface.js": "application/javascript",
 }
 
-# ВАЖНО: app создаётся здесь, на верхнем уровне
-app = FastAPI(title="Parser")
-
-# ============================================================================
-# ХРАНИЛИЩЕ
-# ============================================================================
 def init_storage() -> Dict[str, Any]:
     if DATA_FILE.exists():
         try:
@@ -97,9 +74,6 @@ def find_user(data: Dict[str, Any], username: str) -> Optional[Dict[str, Any]]:
 def hash_password(password: str, salt: str) -> str:
     return hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 260000).hex()
 
-# ============================================================================
-# ПАРСИНГ ЧЕРЕЗ PLAYWRIGHT
-# ============================================================================
 async def parse_stage_channel_playwright(
     token: str, stage_channel_id: str, target_role_id: str,
     whitelist: List[str], blacklist: List[str],
@@ -113,24 +87,23 @@ async def parse_stage_channel_playwright(
     whitelist_set = [str(x).strip() for x in whitelist if str(x).strip()]
     blacklist_set = [str(x).strip() for x in blacklist if str(x).strip()]
 
-    # Формируем JavaScript БЕЗ f-strings — через конкатенацию
     wl_json = json.dumps(whitelist_set)
     bl_json = json.dumps(blacklist_set)
 
-    js_code = """
-    async () => {
+    js_code = f"""
+    async () => {{
         const token = localStorage.getItem('token').replace(/^"|"$/g, '');
-        const headers = { 'Authorization': token, 'Content-Type': 'application/json' };
-        const channelRes = await fetch('https://discord.com/api/v9/channels/""" + stage_channel_id + """', { headers });
+        const headers = {{ 'Authorization': token, 'Content-Type': 'application/json' }};
+        const channelRes = await fetch('https://discord.com/api/v9/channels/{stage_channel_id}', {{ headers }});
         if (!channelRes.ok) throw new Error('Ошибка канала: ' + channelRes.status);
         const channelData = await channelRes.json();
-        const vsRes = await fetch('https://discord.com/api/v9/channels/""" + stage_channel_id + """/voice-states', { headers });
+        const vsRes = await fetch('https://discord.com/api/v9/channels/{stage_channel_id}/voice-states', {{ headers }});
         const voiceStates = vsRes.ok ? await vsRes.json() : [];
         const memberMap = new Map();
-        const blacklist = """ + bl_json + """;
-        const whitelist = """ + wl_json + """;
-        const targetRoleId = '""" + target_role_id + """';
-        for (const vs of voiceStates) {
+        const blacklist = {bl_json};
+        const whitelist = {wl_json};
+        const targetRoleId = '{target_role_id}';
+        for (const vs of voiceStates) {{
             const member = vs.member;
             if (!member || !member.user) continue;
             const user = member.user;
@@ -142,10 +115,10 @@ async def parse_stage_channel_playwright(
             if (!hasRole && !inWl) continue;
             const name = member.nick || user.global_name || user.username || 'Unknown';
             const isHandRaised = vs.request_to_speak_timestamp !== null;
-            memberMap.set(uid, { id: uid, name, bot: user.bot || false, roles, hasRole, inWl, handRaised: isHandRaised });
-        }
-        return { guild_name: 'Discord Server', channel_name: channelData.name || 'Stage', members: Array.from(memberMap.values()) };
-    }
+            memberMap.set(uid, {{ id: uid, name, bot: user.bot || false, roles, hasRole, inWl, handRaised: isHandRaised }});
+        }}
+        return {{ guild_name: 'Discord Server', channel_name: channelData.name || 'Stage', members: Array.from(memberMap.values()) }};
+    }}
     """
 
     async with async_playwright() as p:
@@ -154,7 +127,7 @@ async def parse_stage_channel_playwright(
             args=['--disable-blink-features=AutomationControlled', '--no-sandbox', '--disable-dev-shm-usage']
         )
         context = await browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
             viewport={"width": 1920, "height": 1080},
             locale="ru-RU"
         )
@@ -163,15 +136,16 @@ async def parse_stage_channel_playwright(
 
         try:
             await page.goto("https://discord.com/login", wait_until="domcontentloaded", timeout=15000)
-            await page.evaluate("() => { localStorage.setItem('token', '\"""" + clean_token + """\"'); }")
+            token_script = f"() => {{ localStorage.setItem('token', '{clean_token}'); }}"
+            await page.evaluate(token_script)
             await page.goto("https://discord.com/app", wait_until="networkidle", timeout=20000)
-            await page.goto("https://discord.com/channels/@me/" + stage_channel_id, wait_until="networkidle", timeout=15000)
+            await page.goto(f"https://discord.com/channels/@me/{stage_channel_id}", wait_until="networkidle", timeout=15000)
             result = await page.evaluate(js_code)
 
             members_list = result.get("members", [])
-            with_role_lines = [m['name'] + " — <@" + m['id'] + ">" for m in members_list if m.get('hasRole')]
-            whitelist_lines = [m['name'] + " — <@" + m['id'] + ">" for m in members_list if m.get('inWl')]
-            raised_hand_lines = [m['name'] + " — <@" + m['id'] + ">" for m in members_list if m.get('handRaised')]
+            with_role_lines = [f"{m['name']} — <@{m['id']}>" for m in members_list if m.get('hasRole')]
+            whitelist_lines = [f"{m['name']} — <@{m['id']}>" for m in members_list if m.get('inWl')]
+            raised_hand_lines = [f"{m['name']} — <@{m['id']}>" for m in members_list if m.get('handRaised')]
 
             formatted_text = "\n".join([
                 "1. Люди с ролью:", *(with_role_lines or ["— Нет участников"]), "",
@@ -200,7 +174,8 @@ async def check_token_playwright(token: str) -> Dict[str, Any]:
             browser = await p.chromium.launch(headless=True, args=['--no-sandbox'])
             page = await browser.new_page()
             await page.goto("https://discord.com/login", wait_until="domcontentloaded", timeout=10000)
-            await page.evaluate("() => { localStorage.setItem('token', '\"""" + clean_token + """\"'); }")
+            token_script = f"() => {{ localStorage.setItem('token', '{clean_token}'); }}"
+            await page.evaluate(token_script)
             await page.goto("https://discord.com/app", wait_until="networkidle", timeout=15000)
             user_info = await page.evaluate("""async () => {
                 const token = localStorage.getItem('token').replace(/^"|"$/g, '');
@@ -216,9 +191,6 @@ async def check_token_playwright(token: str) -> Dict[str, Any]:
     except Exception as e:
         return {"valid": False, "error": str(e)}
 
-# ============================================================================
-# МОДЕЛИ
-# ============================================================================
 class LoginRequest(BaseModel):
     username: str
     password: str
@@ -246,9 +218,6 @@ class ProfileCreateRequest(BaseModel):
 class ListAddRequest(BaseModel):
     user_id: str
 
-# ============================================================================
-# АВТОРИЗАЦИЯ
-# ============================================================================
 def get_session(request: Request, session: Optional[str] = Cookie(None)) -> Dict[str, Any]:
     if not session:
         raise HTTPException(status_code=401, detail="Не авторизован")
@@ -261,16 +230,13 @@ def get_session(request: Request, session: Optional[str] = Cookie(None)) -> Dict
 @app.post("/api/login")
 async def api_login(payload: LoginRequest, response: Response):
     data = init_storage()
-    # Авто-создание админа при первом входе
     user = find_user(data, payload.username)
     if not user and payload.username == ADMIN_USERNAME and payload.password == ADMIN_PASSWORD:
         salt = secrets.token_hex(16)
         user = {
-            "id": "admin",
-            "username": ADMIN_USERNAME,
+            "id": "admin", "username": ADMIN_USERNAME,
             "password_hash": hash_password(ADMIN_PASSWORD, salt),
-            "salt": salt,
-            "created_at": int(time.time()),
+            "salt": salt, "created_at": int(time.time()),
         }
         data["users"].append(user)
         save_storage(data)
@@ -282,8 +248,7 @@ async def api_login(payload: LoginRequest, response: Response):
 
     session_id = secrets.token_hex(32)
     data["sessions"][session_id] = {
-        "username": payload.username,
-        "user_id": user.get("id"),
+        "username": payload.username, "user_id": user.get("id"),
         "is_admin": payload.username == ADMIN_USERNAME,
         "expires": time.time() + SESSION_TTL_SECONDS,
     }
@@ -302,11 +267,9 @@ async def api_register(payload: RegisterRequest):
         raise HTTPException(status_code=400, detail="Пользователь уже существует")
     salt = secrets.token_hex(16)
     new_user = {
-        "id": secrets.token_hex(4),
-        "username": payload.username,
+        "id": secrets.token_hex(4), "username": payload.username,
         "password_hash": hash_password(payload.password, salt),
-        "salt": salt,
-        "created_at": int(time.time()),
+        "salt": salt, "created_at": int(time.time()),
     }
     data["users"].append(new_user)
     save_storage(data)
@@ -326,15 +289,11 @@ async def api_me(sess: Dict[str, Any] = Depends(get_session)):
     data = init_storage()
     user = find_user(data, sess["username"])
     return {
-        "username": sess["username"],
-        "id": sess.get("user_id"),
+        "username": sess["username"], "id": sess.get("user_id"),
         "is_admin": sess.get("is_admin", False),
         "created_at": user.get("created_at") if user else None,
     }
 
-# ============================================================================
-# ТОКЕНЫ
-# ============================================================================
 @app.post("/api/accounts")
 async def api_add_account(payload: AccountCreateRequest, sess: Dict[str, Any] = Depends(get_session)):
     clean_token = payload.token.strip()
@@ -348,15 +307,10 @@ async def api_add_account(payload: AccountCreateRequest, sess: Dict[str, Any] = 
     if any(a.get("token_hash") == token_hash for a in data["accounts"]):
         raise HTTPException(status_code=400, detail="Этот токен уже добавлен")
     new_acc = {
-        "id": secrets.token_hex(6),
-        "token": clean_token,
-        "token_hash": token_hash,
+        "id": secrets.token_hex(6), "token": clean_token, "token_hash": token_hash,
         "label": payload.label or user_info.get("username", "Unknown"),
-        "username": user_info.get("username"),
-        "user_id": user_info.get("id"),
-        "status": "valid",
-        "added_at": int(time.time()),
-        "added_by": sess["username"],
+        "username": user_info.get("username"), "user_id": user_info.get("id"),
+        "status": "valid", "added_at": int(time.time()), "added_by": sess["username"],
     }
     data["accounts"].append(new_acc)
     save_storage(data)
@@ -364,8 +318,7 @@ async def api_add_account(payload: AccountCreateRequest, sess: Dict[str, Any] = 
 
 @app.get("/api/accounts")
 async def api_get_accounts(sess: Dict[str, Any] = Depends(get_session)):
-    data = init_storage()
-    return {"accounts": data["accounts"]}
+    return {"accounts": init_storage()["accounts"]}
 
 @app.delete("/api/accounts/{account_id}")
 async def api_delete_account(account_id: str, sess: Dict[str, Any] = Depends(get_session)):
@@ -374,19 +327,13 @@ async def api_delete_account(account_id: str, sess: Dict[str, Any] = Depends(get
     save_storage(data)
     return {"status": "ok"}
 
-# ============================================================================
-# ПРОФИЛИ
-# ============================================================================
 @app.post("/api/profiles")
 async def api_add_profile(payload: ProfileCreateRequest, sess: Dict[str, Any] = Depends(get_session)):
     data = init_storage()
     new_profile = {
-        "id": secrets.token_hex(6),
-        "name": payload.name,
-        "channel_id": payload.channel_id,
-        "role_id": payload.role_id,
-        "created_at": int(time.time()),
-        "created_by": sess["username"],
+        "id": secrets.token_hex(6), "name": payload.name,
+        "channel_id": payload.channel_id, "role_id": payload.role_id,
+        "created_at": int(time.time()), "created_by": sess["username"],
     }
     data["profiles"].append(new_profile)
     save_storage(data)
@@ -394,8 +341,7 @@ async def api_add_profile(payload: ProfileCreateRequest, sess: Dict[str, Any] = 
 
 @app.get("/api/profiles")
 async def api_get_profiles(sess: Dict[str, Any] = Depends(get_session)):
-    data = init_storage()
-    return {"profiles": data["profiles"]}
+    return {"profiles": init_storage()["profiles"]}
 
 @app.delete("/api/profiles/{profile_id}")
 async def api_delete_profile(profile_id: str, sess: Dict[str, Any] = Depends(get_session)):
@@ -404,9 +350,6 @@ async def api_delete_profile(profile_id: str, sess: Dict[str, Any] = Depends(get
     save_storage(data)
     return {"status": "ok"}
 
-# ============================================================================
-# СПИСКИ
-# ============================================================================
 @app.get("/api/lists")
 async def api_get_lists(sess: Dict[str, Any] = Depends(get_session)):
     data = init_storage()
@@ -435,29 +378,21 @@ async def api_remove_from_list(list_type: str, user_id: str, sess: Dict[str, Any
         save_storage(data)
     return {"status": "ok"}
 
-# ============================================================================
-# ПАРСИНГ
-# ============================================================================
 @app.post("/api/parse")
 async def api_parse(payload: ParseRequest, sess: Dict[str, Any] = Depends(get_session)):
     data = init_storage()
     try:
         result = await parse_stage_channel_playwright(
-            token=payload.token,
-            stage_channel_id=payload.stage_channel_id,
+            token=payload.token, stage_channel_id=payload.stage_channel_id,
             target_role_id=payload.target_role_id,
             whitelist=payload.whitelist or data["whitelist"],
             blacklist=payload.blacklist or data["blacklist"],
         )
         history_entry = {
-            "id": secrets.token_hex(6),
-            "timestamp": int(time.time()),
-            "user": sess["username"],
-            "channel_id": payload.stage_channel_id,
-            "total": result["total_in_stage"],
-            "with_role": result["count_role"],
-            "whitelist": result["count_whitelist"],
-            "raised_hand": result["count_raised_hand"],
+            "id": secrets.token_hex(6), "timestamp": int(time.time()),
+            "user": sess["username"], "channel_id": payload.stage_channel_id,
+            "total": result["total_in_stage"], "with_role": result["count_role"],
+            "whitelist": result["count_whitelist"], "raised_hand": result["count_raised_hand"],
         }
         data["history"].append(history_entry)
         if len(data["history"]) > 100:
@@ -469,12 +404,8 @@ async def api_parse(payload: ParseRequest, sess: Dict[str, Any] = Depends(get_se
 
 @app.get("/api/history")
 async def api_get_history(sess: Dict[str, Any] = Depends(get_session)):
-    data = init_storage()
-    return {"history": data["history"]}
+    return {"history": init_storage()["history"]}
 
-# ============================================================================
-# СТАТИКА И HTML
-# ============================================================================
 @app.get("/static/{filename}")
 async def static_files(filename: str):
     media = STATIC_FILES.get(filename)
@@ -663,7 +594,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     </main>
 </div>
 <div id="toastWrap" class="toast-wrap" aria-live="polite"></div>
-<script src="/static/interface.js?v=4"></script>
+<script src="/static/interface.js?v=6"></script>
 </body>
 </html>
 """
@@ -672,12 +603,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 async def index_page():
     return HTMLResponse(content=HTML_TEMPLATE)
 
-# Health-check для Render
 @app.get("/health")
 async def health():
     return {"status": "ok"}
-
-if __name__ == "__main__":
-    import uvicorn
-    port = int(os.environ.get("PORT", 8000))
-    uvicorn.run(app, host="0.0.0.0", port=port, reload=False)
