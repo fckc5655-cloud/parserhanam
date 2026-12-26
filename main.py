@@ -1,12 +1,5 @@
 """
-================================================================================
-PARSER — панель управления (Playwright версия для защиты от банов)
-================================================================================
-УСТАНОВКА:
-pip install fastapi uvicorn aiohttp websockets pydantic playwright playwright-stealth
-playwright install chromium
-ЗАПУСК:
-uvicorn main:app --host 0.0.0.0 --port 8000
+PARSER — панель управления (Playwright версия)
 """
 import os
 import sys
@@ -17,15 +10,12 @@ import secrets
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-from collections import defaultdict, deque
 
-from fastapi import FastAPI, Request, HTTPException, status, Depends, Cookie
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi import FastAPI, Request, HTTPException, Response, Depends, Cookie
+from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
 import asyncio
 import aiohttp
-
-# --- Playwright Imports ---
 from playwright.async_api import async_playwright
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -42,15 +32,13 @@ def _resolve_storage_dir() -> Path:
 STORAGE_DIR = _resolve_storage_dir()
 DATA_FILE = STORAGE_DIR / "data.json"
 
-# ==============================================================================
+# ============================================================================
 # КОНФИГУРАЦИЯ
-# ==============================================================================
+# ============================================================================
 ADMIN_USERNAME = os.environ.get("PARSER_ADMIN_LOGIN", "eurobass")
 ADMIN_PASSWORD = os.environ.get("PARSER_ADMIN_PASSWORD", "sosal")
-
 SESSION_COOKIE_NAME = "parser_session"
 SESSION_TTL_SECONDS = 86400 * 7
-DISCORD_API_BASE = "https://discord.com/api/v9"
 
 STATIC_DIR = BASE_DIR / "static"
 STATIC_FILES = {
@@ -61,14 +49,15 @@ STATIC_FILES = {
     "style.css": "text/css",
     "theme.js": "application/javascript",
     "icons.js": "application/javascript",
-    "interface.js": "application/javascript",  # <-- ДОБАВЛЕНО
+    "interface.js": "application/javascript",
 }
 
-app = FastAPI()
+# ВАЖНО: app создаётся здесь, на верхнем уровне
+app = FastAPI(title="Parser")
 
-# ==============================================================================
-# ХРАНИЛИЩЕ ДАННЫХ
-# ==============================================================================
+# ============================================================================
+# ХРАНИЛИЩЕ
+# ============================================================================
 def init_storage() -> Dict[str, Any]:
     if DATA_FILE.exists():
         try:
@@ -86,13 +75,8 @@ def init_storage() -> Dict[str, Any]:
         except Exception:
             pass
     return {
-        "users": [],
-        "accounts": [],
-        "profiles": [],
-        "whitelist": [],
-        "blacklist": [],
-        "history": [],
-        "sessions": {},
+        "users": [], "accounts": [], "profiles": [],
+        "whitelist": [], "blacklist": [], "history": [], "sessions": {},
     }
 
 def save_storage(data: Dict[str, Any]) -> None:
@@ -113,15 +97,12 @@ def find_user(data: Dict[str, Any], username: str) -> Optional[Dict[str, Any]]:
 def hash_password(password: str, salt: str) -> str:
     return hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 260000).hex()
 
-# ==============================================================================
-# БЕЗОПАСНЫЙ ПАРСИНГ ЧЕРЕЗ PLAYWRIGHT
-# ==============================================================================
+# ============================================================================
+# ПАРСИНГ ЧЕРЕЗ PLAYWRIGHT
+# ============================================================================
 async def parse_stage_channel_playwright(
-    token: str,
-    stage_channel_id: str,
-    target_role_id: str,
-    whitelist: List[str],
-    blacklist: List[str],
+    token: str, stage_channel_id: str, target_role_id: str,
+    whitelist: List[str], blacklist: List[str],
 ) -> Dict[str, Any]:
     clean_token = token.strip().strip('"').strip("'")
     if len(clean_token) < 50:
@@ -129,62 +110,68 @@ async def parse_stage_channel_playwright(
 
     stage_channel_id = str(stage_channel_id).strip()
     target_role_id = str(target_role_id).strip()
-    whitelist_set = {str(x).strip() for x in whitelist if str(x).strip()}
-    blacklist_set = {str(x).strip() for x in blacklist if str(x).strip()}
+    whitelist_set = [str(x).strip() for x in whitelist if str(x).strip()]
+    blacklist_set = [str(x).strip() for x in blacklist if str(x).strip()]
+
+    # Формируем JavaScript БЕЗ f-strings — через конкатенацию
+    wl_json = json.dumps(whitelist_set)
+    bl_json = json.dumps(blacklist_set)
+
+    js_code = """
+    async () => {
+        const token = localStorage.getItem('token').replace(/^"|"$/g, '');
+        const headers = { 'Authorization': token, 'Content-Type': 'application/json' };
+        const channelRes = await fetch('https://discord.com/api/v9/channels/""" + stage_channel_id + """', { headers });
+        if (!channelRes.ok) throw new Error('Ошибка канала: ' + channelRes.status);
+        const channelData = await channelRes.json();
+        const vsRes = await fetch('https://discord.com/api/v9/channels/""" + stage_channel_id + """/voice-states', { headers });
+        const voiceStates = vsRes.ok ? await vsRes.json() : [];
+        const memberMap = new Map();
+        const blacklist = """ + bl_json + """;
+        const whitelist = """ + wl_json + """;
+        const targetRoleId = '""" + target_role_id + """';
+        for (const vs of voiceStates) {
+            const member = vs.member;
+            if (!member || !member.user) continue;
+            const user = member.user;
+            const roles = member.roles || [];
+            const uid = user.id;
+            if (blacklist.includes(uid)) continue;
+            const hasRole = targetRoleId && roles.includes(targetRoleId);
+            const inWl = whitelist.includes(uid);
+            if (!hasRole && !inWl) continue;
+            const name = member.nick || user.global_name || user.username || 'Unknown';
+            const isHandRaised = vs.request_to_speak_timestamp !== null;
+            memberMap.set(uid, { id: uid, name, bot: user.bot || false, roles, hasRole, inWl, handRaised: isHandRaised });
+        }
+        return { guild_name: 'Discord Server', channel_name: channelData.name || 'Stage', members: Array.from(memberMap.values()) };
+    }
+    """
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(
             headless=True,
-            args=['--disable-blink-features=AutomationControlled', '--no-sandbox']
+            args=['--disable-blink-features=AutomationControlled', '--no-sandbox', '--disable-dev-shm-usage']
         )
         context = await browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             viewport={"width": 1920, "height": 1080},
             locale="ru-RU"
         )
-        await context.add_init_script("""
-            Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-        """)
+        await context.add_init_script("Object.defineProperty(navigator, 'webdriver', { get: () => undefined });")
         page = await context.new_page()
 
         try:
             await page.goto("https://discord.com/login", wait_until="domcontentloaded", timeout=15000)
-            await page.evaluate(f"""() => {{ localStorage.setItem('token', '"{clean_token}"'); }}""")
+            await page.evaluate("() => { localStorage.setItem('token', '\"""" + clean_token + """\"'); }")
             await page.goto("https://discord.com/app", wait_until="networkidle", timeout=20000)
-            await page.goto(f"https://discord.com/channels/@me/{stage_channel_id}", wait_until="networkidle", timeout=15000)
-            
-            result = await page.evaluate(f"""async () => {{
-                const token = localStorage.getItem('token').replace(/"/g, '');
-                const headers = {{ 'Authorization': token, 'Content-Type': 'application/json' }};
-                const channelRes = await fetch('https://discord.com/api/v9/channels/{stage_channel_id}', {{ headers }});
-                if (!channelRes.ok) throw new Error(`Ошибка канала: ${{channelRes.status}}`);
-                const channelData = await channelRes.json();
-                const guildId = channelData.guild_id;
-                const vsRes = await fetch('https://discord.com/api/v9/channels/{stage_channel_id}/voice-states', {{ headers }});
-                const voiceStates = vsRes.ok ? await vsRes.json() : [];
-                const members = [];
-                const memberMap = new Map();
-                for (const vs of voiceStates) {{
-                    const member = vs.member;
-                    if (!member || !member.user) continue;
-                    const user = member.user;
-                    const roles = member.roles || [];
-                    const uid = user.id;
-                    if (['{ "', '".join(blacklist_set) }'].includes(uid)) continue;
-                    const hasRole = '{target_role_id}' && roles.includes('{target_role_id}');
-                    const inWl = ['{ "', '".join(whitelist_set) }'].includes(uid);
-                    if (!hasRole && !inWl) continue;
-                    const name = member.nick || user.global_name || user.username || 'Unknown';
-                    const isHandRaised = vs.request_to_speak_timestamp !== null;
-                    memberMap.set(uid, {{ id: uid, name, bot: user.bot || false, roles, hasRole, inWl, handRaised: isHandRaised }});
-                }}
-                return {{ guild_name: 'Discord Server', channel_name: channelData.name || 'Stage', members: Array.from(memberMap.values()) }};
-            }}""")
+            await page.goto("https://discord.com/channels/@me/" + stage_channel_id, wait_until="networkidle", timeout=15000)
+            result = await page.evaluate(js_code)
 
             members_list = result.get("members", [])
-            with_role_lines = [f"{m['name']} — <@{m['id']}>" for m in members_list if m['hasRole']]
-            whitelist_lines = [f"{m['name']} — <@{m['id']}>" for m in members_list if m['inWl']]
-            raised_hand_lines = [f"{m['name']} — <@{m['id']}>" for m in members_list if m['handRaised']]
+            with_role_lines = [m['name'] + " — <@" + m['id'] + ">" for m in members_list if m.get('hasRole')]
+            whitelist_lines = [m['name'] + " — <@" + m['id'] + ">" for m in members_list if m.get('inWl')]
+            raised_hand_lines = [m['name'] + " — <@" + m['id'] + ">" for m in members_list if m.get('handRaised')]
 
             formatted_text = "\n".join([
                 "1. Люди с ролью:", *(with_role_lines or ["— Нет участников"]), "",
@@ -206,9 +193,32 @@ async def parse_stage_channel_playwright(
         finally:
             await browser.close()
 
-# ==============================================================================
-# API МОДЕЛИ
-# ==============================================================================
+async def check_token_playwright(token: str) -> Dict[str, Any]:
+    clean_token = token.strip()
+    try:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=True, args=['--no-sandbox'])
+            page = await browser.new_page()
+            await page.goto("https://discord.com/login", wait_until="domcontentloaded", timeout=10000)
+            await page.evaluate("() => { localStorage.setItem('token', '\"""" + clean_token + """\"'); }")
+            await page.goto("https://discord.com/app", wait_until="networkidle", timeout=15000)
+            user_info = await page.evaluate("""async () => {
+                const token = localStorage.getItem('token').replace(/^"|"$/g, '');
+                const res = await fetch('https://discord.com/api/v9/users/@me', { headers: { 'Authorization': token } });
+                if (res.ok) {
+                    const data = await res.json();
+                    return { valid: true, username: data.global_name || data.username, id: data.id };
+                }
+                return { valid: false };
+            }""")
+            await browser.close()
+            return user_info
+    except Exception as e:
+        return {"valid": False, "error": str(e)}
+
+# ============================================================================
+# МОДЕЛИ
+# ============================================================================
 class LoginRequest(BaseModel):
     username: str
     password: str
@@ -233,9 +243,12 @@ class ProfileCreateRequest(BaseModel):
     channel_id: str
     role_id: str
 
-# ==============================================================================
+class ListAddRequest(BaseModel):
+    user_id: str
+
+# ============================================================================
 # АВТОРИЗАЦИЯ
-# ==============================================================================
+# ============================================================================
 def get_session(request: Request, session: Optional[str] = Cookie(None)) -> Dict[str, Any]:
     if not session:
         raise HTTPException(status_code=401, detail="Не авторизован")
@@ -245,21 +258,28 @@ def get_session(request: Request, session: Optional[str] = Cookie(None)) -> Dict
         raise HTTPException(status_code=401, detail="Сессия истекла")
     return sess_data
 
-def require_admin(request: Request, session: Optional[str] = Cookie(None)) -> Dict[str, Any]:
-    sess = get_session(request, session)
-    if sess.get("username") != ADMIN_USERNAME:
-        raise HTTPException(status_code=403, detail="Только для администратора")
-    return sess
-
 @app.post("/api/login")
 async def api_login(payload: LoginRequest, response: Response):
     data = init_storage()
+    # Авто-создание админа при первом входе
     user = find_user(data, payload.username)
+    if not user and payload.username == ADMIN_USERNAME and payload.password == ADMIN_PASSWORD:
+        salt = secrets.token_hex(16)
+        user = {
+            "id": "admin",
+            "username": ADMIN_USERNAME,
+            "password_hash": hash_password(ADMIN_PASSWORD, salt),
+            "salt": salt,
+            "created_at": int(time.time()),
+        }
+        data["users"].append(user)
+        save_storage(data)
+
     if not user:
         raise HTTPException(status_code=401, detail="Неверный логин или пароль")
     if user.get("password_hash") != hash_password(payload.password, user.get("salt", "")):
         raise HTTPException(status_code=401, detail="Неверный логин или пароль")
-    
+
     session_id = secrets.token_hex(32)
     data["sessions"][session_id] = {
         "username": payload.username,
@@ -277,11 +297,9 @@ async def api_register(payload: RegisterRequest):
         raise HTTPException(status_code=400, detail="Некорректный логин")
     if len(payload.password) < 8:
         raise HTTPException(status_code=400, detail="Пароль минимум 8 символов")
-    
     data = init_storage()
     if find_user(data, payload.username):
         raise HTTPException(status_code=400, detail="Пользователь уже существует")
-    
     salt = secrets.token_hex(16)
     new_user = {
         "id": secrets.token_hex(4),
@@ -314,45 +332,21 @@ async def api_me(sess: Dict[str, Any] = Depends(get_session)):
         "created_at": user.get("created_at") if user else None,
     }
 
-# ==============================================================================
-# ТОКЕНЫ И АККАУНТЫ
-# ==============================================================================
+# ============================================================================
+# ТОКЕНЫ
+# ============================================================================
 @app.post("/api/accounts")
 async def api_add_account(payload: AccountCreateRequest, sess: Dict[str, Any] = Depends(get_session)):
     clean_token = payload.token.strip()
     if not clean_token:
         raise HTTPException(status_code=400, detail="Токен не может быть пустым")
-    
-    # Проверяем токен через Playwright
-    try:
-        async with async_playwright() as p:
-            browser = await p.chromium.launch(headless=True, args=['--disable-blink-features=AutomationControlled'])
-            page = await browser.new_page()
-            await page.goto("https://discord.com/login", wait_until="domcontentloaded")
-            await page.evaluate(f"""() => {{ localStorage.setItem('token', '"{clean_token}"'); }}""")
-            await page.goto("https://discord.com/app", wait_until="networkidle", timeout=10000)
-            
-            user_info = await page.evaluate("""async () => {
-                const token = localStorage.getItem('token').replace(/"/g, '');
-                const res = await fetch('https://discord.com/api/v9/users/@me', { headers: { 'Authorization': token } });
-                if (res.ok) {
-                    const data = await res.json();
-                    return { valid: true, username: data.global_name || data.username, id: data.id };
-                }
-                return { valid: false };
-            }""")
-            await browser.close()
-            
-            if not user_info.get("valid"):
-                raise HTTPException(status_code=400, detail="Недействительный токен")
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Ошибка проверки токена: {str(e)}")
-    
+    user_info = await check_token_playwright(clean_token)
+    if not user_info.get("valid"):
+        raise HTTPException(status_code=400, detail="Недействительный токен")
     data = init_storage()
     token_hash = hashlib.sha256(clean_token.encode()).hexdigest()
     if any(a.get("token_hash") == token_hash for a in data["accounts"]):
         raise HTTPException(status_code=400, detail="Этот токен уже добавлен")
-    
     new_acc = {
         "id": secrets.token_hex(6),
         "token": clean_token,
@@ -380,9 +374,9 @@ async def api_delete_account(account_id: str, sess: Dict[str, Any] = Depends(get
     save_storage(data)
     return {"status": "ok"}
 
-# ==============================================================================
-# ПРОФИЛИ ТРИБУН
-# ==============================================================================
+# ============================================================================
+# ПРОФИЛИ
+# ============================================================================
 @app.post("/api/profiles")
 async def api_add_profile(payload: ProfileCreateRequest, sess: Dict[str, Any] = Depends(get_session)):
     data = init_storage()
@@ -410,23 +404,21 @@ async def api_delete_profile(profile_id: str, sess: Dict[str, Any] = Depends(get
     save_storage(data)
     return {"status": "ok"}
 
-# ==============================================================================
-# СПИСКИ (WHITELIST/BLACKLIST)
-# ==============================================================================
+# ============================================================================
+# СПИСКИ
+# ============================================================================
 @app.get("/api/lists")
 async def api_get_lists(sess: Dict[str, Any] = Depends(get_session)):
     data = init_storage()
     return {"whitelist": data["whitelist"], "blacklist": data["blacklist"]}
 
 @app.post("/api/lists/{list_type}")
-async def api_add_to_list(list_type: str, payload: Dict[str, str], sess: Dict[str, Any] = Depends(get_session)):
+async def api_add_to_list(list_type: str, payload: ListAddRequest, sess: Dict[str, Any] = Depends(get_session)):
     if list_type not in ("whitelist", "blacklist"):
         raise HTTPException(status_code=400, detail="Некорректный тип списка")
-    
-    user_id = payload.get("user_id", "").strip()
+    user_id = payload.user_id.strip()
     if not user_id:
-        raise HTTPException(status_code=400, detail="ID пользователя не может быть пустым")
-    
+        raise HTTPException(status_code=400, detail="ID не может быть пустым")
     data = init_storage()
     if user_id not in data[list_type]:
         data[list_type].append(user_id)
@@ -437,16 +429,15 @@ async def api_add_to_list(list_type: str, payload: Dict[str, str], sess: Dict[st
 async def api_remove_from_list(list_type: str, user_id: str, sess: Dict[str, Any] = Depends(get_session)):
     if list_type not in ("whitelist", "blacklist"):
         raise HTTPException(status_code=400, detail="Некорректный тип списка")
-    
     data = init_storage()
     if user_id in data[list_type]:
         data[list_type].remove(user_id)
         save_storage(data)
     return {"status": "ok"}
 
-# ==============================================================================
+# ============================================================================
 # ПАРСИНГ
-# ==============================================================================
+# ============================================================================
 @app.post("/api/parse")
 async def api_parse(payload: ParseRequest, sess: Dict[str, Any] = Depends(get_session)):
     data = init_storage()
@@ -458,8 +449,6 @@ async def api_parse(payload: ParseRequest, sess: Dict[str, Any] = Depends(get_se
             whitelist=payload.whitelist or data["whitelist"],
             blacklist=payload.blacklist or data["blacklist"],
         )
-        
-        # Сохраняем в историю
         history_entry = {
             "id": secrets.token_hex(6),
             "timestamp": int(time.time()),
@@ -474,7 +463,6 @@ async def api_parse(payload: ParseRequest, sess: Dict[str, Any] = Depends(get_se
         if len(data["history"]) > 100:
             data["history"] = data["history"][-100:]
         save_storage(data)
-        
         return {"status": "ok", "data": result}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -484,9 +472,9 @@ async def api_get_history(sess: Dict[str, Any] = Depends(get_session)):
     data = init_storage()
     return {"history": data["history"]}
 
-# ==============================================================================
+# ============================================================================
 # СТАТИКА И HTML
-# ==============================================================================
+# ============================================================================
 @app.get("/static/{filename}")
 async def static_files(filename: str):
     media = STATIC_FILES.get(filename)
@@ -500,7 +488,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Parser — Stage Channel Toolkit</title>
+<title>Parser</title>
 <link rel="stylesheet" href="/static/style.css">
 <link rel="stylesheet" href="/static/interface.css">
 <link rel="stylesheet" href="/static/motion.css">
@@ -515,47 +503,37 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             <h1>Parser</h1>
             <p>Stage Channel Toolkit</p>
         </div>
-        <ul class="auth-feats">
-            <li><i data-ico="shieldCheck"></i><span>Пароли хранятся только как PBKDF2-хэш</span></li>
-            <li><i data-ico="id"></i><span>Свой ID для каждого аккаунта</span></li>
-            <li><i data-ico="bolt2"></i><span>Парсинг трибуны в один клик</span></li>
-        </ul>
-        <div class="foot">© Parser · доступ по логину и паролю</div>
+        <div class="foot">© Parser</div>
     </aside>
     <div class="auth-main">
         <div class="auth-switch" role="tablist">
-            <button type="button" id="modeLoginBtn" class="auth-mode-btn active" onclick="setAuthMode('login')"><i data-ico="login"></i> Вход</button>
-            <button type="button" id="modeRegisterBtn" class="auth-mode-btn" onclick="setAuthMode('register')"><i data-ico="userPlus"></i> Регистрация</button>
+            <button type="button" id="modeLoginBtn" class="auth-mode-btn active" onclick="setAuthMode('login')">Вход</button>
+            <button type="button" id="modeRegisterBtn" class="auth-mode-btn" onclick="setAuthMode('register')">Регистрация</button>
         </div>
         <div id="authError" class="auth-error" role="alert"></div>
         <form id="loginForm" autocomplete="on">
             <h1>Вход в панель</h1>
-            <p class="sub">Введите логин и пароль, чтобы продолжить.</p>
             <div class="input-group">
                 <label for="loginUsername">Логин</label>
-                <input type="text" id="loginUsername" class="input-field" placeholder="Ваш логин" autocomplete="username" required>
+                <input type="text" id="loginUsername" class="input-field" placeholder="Ваш логин" required>
             </div>
             <div class="input-group">
                 <label for="loginPassword">Пароль</label>
-                <div class="pw-wrap">
-                    <input type="password" id="loginPassword" class="input-field" placeholder="••••••••" autocomplete="current-password" required>
-                    <button type="button" class="pw-toggle" data-pw="loginPassword" aria-label="Показать пароль"><i data-ico="eye"></i></button>
-                </div>
+                <input type="password" id="loginPassword" class="input-field" placeholder="••••••••" required>
             </div>
-            <button type="submit" id="loginBtn" class="btn btn-primary btn-lg btn-block"><i data-ico="login"></i> Войти</button>
+            <button type="submit" class="btn btn-primary btn-lg btn-block">Войти</button>
         </form>
         <form id="registerForm" style="display:none" autocomplete="on">
             <h1>Создать аккаунт</h1>
-            <p class="sub">Логин 3–32 символа, пароль от 8 символов.</p>
             <div class="input-group">
                 <label for="regUsername">Логин</label>
-                <input type="text" id="regUsername" class="input-field" placeholder="Латиница, цифры, _ . -" autocomplete="username" required>
+                <input type="text" id="regUsername" class="input-field" required>
             </div>
             <div class="input-group">
                 <label for="regPassword">Пароль</label>
-                <input type="password" id="regPassword" class="input-field" placeholder="Минимум 8 символов" autocomplete="new-password" required>
+                <input type="password" id="regPassword" class="input-field" required>
             </div>
-            <button type="submit" id="regBtn" class="btn btn-primary btn-lg btn-block"><i data-ico="userPlus"></i> Зарегистрироваться</button>
+            <button type="submit" class="btn btn-primary btn-lg btn-block">Зарегистрироваться</button>
         </form>
     </div>
 </div>
@@ -569,22 +547,20 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             </div>
         </div>
         <div class="topbar-right">
-            <button onclick="loadState()" class="btn btn-outline btn-icon" title="Обновить"><i data-ico="refreshCw"></i></button>
-            <button onclick="logout()" class="btn btn-outline btn-icon" title="Выйти"><i data-ico="logout"></i></button>
+            <button onclick="loadState()" class="btn btn-outline btn-icon">Обновить</button>
+            <button onclick="logout()" class="btn btn-outline btn-icon">Выйти</button>
         </div>
     </header>
     <nav class="nav-tabs" id="mainNav">
-        <button class="tab-btn active" data-tab="tab-parser" onclick="switchTab('tab-parser', this)"><i data-ico="radarSweep"></i> <span class="tab-txt">Парсинг</span></button>
-        <button class="tab-btn" data-tab="tab-profiles" onclick="switchTab('tab-profiles', this)"><i data-ico="layers3"></i> <span class="tab-txt">Профили</span></button>
-        <button class="tab-btn" data-tab="tab-lists" onclick="switchTab('tab-lists', this)"><i data-ico="scale"></i> <span class="tab-txt">Списки</span></button>
-        <button class="tab-btn" data-tab="tab-tokens" onclick="switchTab('tab-tokens', this)"><i data-ico="keyRound"></i> <span class="tab-txt">Токены</span></button>
-        <button class="tab-btn" data-tab="tab-history" onclick="switchTab('tab-history', this)"><i data-ico="historyClock"></i> <span class="tab-txt">История</span></button>
+        <button class="tab-btn active" data-tab="tab-parser" onclick="switchTab('tab-parser', this)">Парсинг</button>
+        <button class="tab-btn" data-tab="tab-profiles" onclick="switchTab('tab-profiles', this)">Профили</button>
+        <button class="tab-btn" data-tab="tab-lists" onclick="switchTab('tab-lists', this)">Списки</button>
+        <button class="tab-btn" data-tab="tab-tokens" onclick="switchTab('tab-tokens', this)">Токены</button>
+        <button class="tab-btn" data-tab="tab-history" onclick="switchTab('tab-history', this)">История</button>
     </nav>
     <main class="wrap">
         <section id="tab-parser" class="tab-section active">
-            <div class="page-head">
-                <div><h1><i data-ico="radarSweep"></i> Парсинг трибуны</h1><p>Участники, роли, White List и поднятые руки — одним запуском.</p></div>
-            </div>
+            <div class="page-head"><div><h1>Парсинг трибуны</h1></div></div>
             <div class="grid-parser">
                 <div class="black-card pad">
                     <div class="card-label">Параметры запуска</div>
@@ -597,10 +573,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                             <label for="selectProfile">Профиль трибуны</label>
                             <select id="selectProfile" class="select-field"></select>
                         </div>
-                        <button id="runParseBtn" onclick="runParser()" class="btn btn-primary btn-lg btn-block"><i data-ico="radarSweep"></i> Запустить парсинг</button>
+                        <button id="runParseBtn" onclick="runParser()" class="btn btn-primary btn-lg btn-block">Запустить парсинг</button>
                         <div class="parse-status" id="parseStatus" data-kind="idle" style="margin-top:12px">
                             <span class="ps-dot"></span>
-                            <div><b id="psTitle">Готово к запуску</b><span id="psSub">Слот и профиль выбраны — можно стартовать</span></div>
+                            <div><b id="psTitle">Готово к запуску</b><span id="psSub">Выберите слот и профиль</span></div>
                         </div>
                     </div>
                 </div>
@@ -608,8 +584,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     <div class="head-row">
                         <div class="card-label">Результат</div>
                         <div class="row-actions">
-                            <button onclick="copyOut()" class="btn btn-outline btn-sm"><i data-ico="copy"></i> Копировать</button>
-                            <button onclick="saveTxt()" class="btn btn-outline btn-sm"><i data-ico="download"></i> .txt</button>
+                            <button onclick="copyOut()" class="btn btn-outline btn-sm">Копировать</button>
+                            <button onclick="saveTxt()" class="btn btn-outline btn-sm">.txt</button>
                         </div>
                     </div>
                     <div class="stats-4" style="margin-top:16px">
@@ -619,32 +595,21 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                         <div class="stat-item"><div class="stat-n" id="stHand">0</div><div class="stat-t">Подняли руку</div></div>
                     </div>
                     <div class="out-wrap" style="margin-top:16px">
-                        <textarea id="parseOut" class="out-area raw-out" readonly placeholder="Здесь будет результат парсинга..."></textarea>
+                        <textarea id="parseOut" class="out-area raw-out" readonly></textarea>
                     </div>
                 </div>
             </div>
         </section>
         <section id="tab-profiles" class="tab-section">
-            <div class="page-head">
-                <div><h1><i data-ico="layers3"></i> Профили трибун</h1><p>Каждая трибуна — ID канала и ID роли.</p></div>
-            </div>
+            <div class="page-head"><div><h1>Профили трибун</h1></div></div>
             <div class="grid-2">
                 <div class="black-card pad">
                     <div class="card-label">Новая трибуна</div>
                     <form id="profileForm" style="margin-top:16px">
-                        <div class="input-group">
-                            <label for="profName">Название</label>
-                            <input type="text" id="profName" class="input-field" placeholder="Например: Main stage" required>
-                        </div>
-                        <div class="input-group">
-                            <label for="profChannel">ID трибуны</label>
-                            <input type="text" id="profChannel" class="input-field mono" placeholder="000000000000000000" required>
-                        </div>
-                        <div class="input-group">
-                            <label for="profRole">ID роли</label>
-                            <input type="text" id="profRole" class="input-field mono" placeholder="000000000000000000" required>
-                        </div>
-                        <button type="submit" class="btn btn-primary btn-block"><i data-ico="plus"></i> Сохранить профиль</button>
+                        <div class="input-group"><label>Название</label><input type="text" id="profName" class="input-field" required></div>
+                        <div class="input-group"><label>ID трибуны</label><input type="text" id="profChannel" class="input-field mono" required></div>
+                        <div class="input-group"><label>ID роли</label><input type="text" id="profRole" class="input-field mono" required></div>
+                        <button type="submit" class="btn btn-primary btn-block">Сохранить</button>
                     </form>
                 </div>
                 <div class="black-card pad">
@@ -654,45 +619,35 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             </div>
         </section>
         <section id="tab-lists" class="tab-section">
-            <div class="page-head">
-                <div><h1><i data-ico="scale"></i> White и Black List</h1><p>Белый список — свои, чёрный — те, кого помечаем отдельно.</p></div>
-            </div>
+            <div class="page-head"><div><h1>White и Black List</h1></div></div>
             <div class="grid-2">
-                <div class="black-card pad list-card wl-card">
-                    <div class="lc-head"><span class="lc-ico"><i data-ico="shieldCheck"></i></span><div><b>White List</b><span>свои люди</span></div></div>
+                <div class="black-card pad">
+                    <div class="lc-head"><b>White List</b></div>
                     <div class="lc-add">
                         <input type="text" id="wlInput" class="input-field mono" placeholder="ID пользователя">
-                        <button onclick="addListId('whitelist')" class="btn btn-emerald"><i data-ico="plus"></i> Добавить</button>
+                        <button onclick="addListId('whitelist')" class="btn btn-emerald">Добавить</button>
                     </div>
                     <div id="wlChips" class="chips"></div>
                 </div>
-                <div class="black-card pad list-card bl-card">
-                    <div class="lc-head"><span class="lc-ico"><i data-ico="shieldX"></i></span><div><b>Black List</b><span>помечаем отдельно</span></div></div>
+                <div class="black-card pad">
+                    <div class="lc-head"><b>Black List</b></div>
                     <div class="lc-add">
                         <input type="text" id="blInput" class="input-field mono" placeholder="ID пользователя">
-                        <button onclick="addListId('blacklist')" class="btn btn-danger"><i data-ico="plus"></i> Добавить</button>
+                        <button onclick="addListId('blacklist')" class="btn btn-danger">Добавить</button>
                     </div>
                     <div id="blChips" class="chips"></div>
                 </div>
             </div>
         </section>
         <section id="tab-tokens" class="tab-section">
-            <div class="page-head">
-                <div><h1><i data-ico="keyRound"></i> Токены и слоты</h1><p>Подключение аккаунтов Discord.</p></div>
-            </div>
+            <div class="page-head"><div><h1>Токены и слоты</h1></div></div>
             <div class="grid-2">
                 <div class="black-card pad">
                     <div class="card-label">Новый аккаунт Discord</div>
                     <form id="tokenForm" style="margin-top:16px">
-                        <div class="input-group">
-                            <label for="tokLabel">Метка (необязательно)</label>
-                            <input type="text" id="tokLabel" class="input-field" placeholder="Например: основной аккаунт">
-                        </div>
-                        <div class="input-group">
-                            <label for="tokValue">Токен аккаунта Discord</label>
-                            <input type="password" id="tokValue" class="input-field mono" placeholder="Токен" required>
-                        </div>
-                        <button type="submit" id="addTokBtn" class="btn btn-primary btn-block"><i data-ico="shieldCheck"></i> Проверить и добавить</button>
+                        <div class="input-group"><label>Метка</label><input type="text" id="tokLabel" class="input-field"></div>
+                        <div class="input-group"><label>Токен</label><input type="password" id="tokValue" class="input-field mono" required></div>
+                        <button type="submit" class="btn btn-primary btn-block">Проверить и добавить</button>
                     </form>
                 </div>
                 <div class="black-card pad">
@@ -702,15 +657,13 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             </div>
         </section>
         <section id="tab-history" class="tab-section">
-            <div class="page-head">
-                <div><h1><i data-ico="historyClock"></i> История парсингов</h1><p>Каждый запуск: кто, когда, сколько на трибуне.</p></div>
-            </div>
+            <div class="page-head"><div><h1>История парсингов</h1></div></div>
             <div id="historyList" class="list-box"></div>
         </section>
     </main>
 </div>
 <div id="toastWrap" class="toast-wrap" aria-live="polite"></div>
-<script src="/static/interface.js?v=3"></script>
+<script src="/static/interface.js?v=4"></script>
 </body>
 </html>
 """
@@ -719,7 +672,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 async def index_page():
     return HTMLResponse(content=HTML_TEMPLATE)
 
-if __name__ == "__main__:
+# Health-check для Render
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
+if __name__ == "__main__":
     import uvicorn
     port = int(os.environ.get("PORT", 8000))
     uvicorn.run(app, host="0.0.0.0", port=port, reload=False)
