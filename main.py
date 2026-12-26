@@ -1855,25 +1855,109 @@ async def api_admin_verify_all(_: Dict[str, Any] = Depends(require_admin)):
 
 # >>> ОБНОВЛЕННЫЙ ЭНДПОИНТ: ПОДДЕРЖКА EMAIL/ПАРОЛЯ <<<
 @app.post("/api/accounts")
-async def api_add_account(payload: AccountCreateRequest, request: Request, sess: Dict[str, Any] = Depends(require_admin)):
+async def api_add_account(payload: AccountCreateRequest, request: Request,
+                         sess: Dict[str, Any] = Depends(require_admin)):
     data = init_storage()
     ip = _af_client_ip(request)
     
-    # Логика 1: Вход по Email/Паролю (с поддержкой 2FA)
+    # Логика 1: Вход по Email/Паролю
     if payload.email and payload.password:
-        login_res = await discord_login_via_creds(payload.email, payload.password, payload.mfa_code, payload.mfa_ticket)
+        login_res = await discord_login_via_creds(
+            payload.email, 
+            payload.password, 
+            payload.mfa_code, 
+            payload.mfa_ticket
+        )
         
-        # Если требуется 2FA, возвращаем тикет фронтенду
+        # Если требуется 2FA
         if login_res.get("mfa_required"):
-            return {"status": "mfa_required", "ticket": login_res.get("ticket"), "error": "Введите код из приложения аутентификатора"}
-            
+            return {
+                "status": "mfa_required", 
+                "ticket": login_res.get("ticket"), 
+                "error": login_res.get("error", "Введите код из приложения аутентификатора")
+            }
+        
+        # Если требуется captcha
+        if login_res.get("captcha_required"):
+            raise HTTPException(
+                status_code=400, 
+                detail=login_res.get("error", "Discord требует капчу. Войдите вручную в браузере.")
+            )
+        
+        # Если ошибка входа
         if not login_res.get("valid"):
             _af_hit("token_fail", _af_hash(data, sess["username"]), payload.email[:10])
             res = _af_record_fail("token:" + str(sess["username"]), "ошибка входа по креденшелам")
             _af_log(data, "login_dead", ip, 40, [str(login_res.get("error", ""))[:100]], sess["username"], "token_add")
             save_storage(data)
-            if res.get("banned"): raise _af_ban_response(AF_BANS[_af_norm_ip(ip)])
+            if res.get("banned"):
+                raise _af_ban_response(AF_BANS[_af_norm_ip(ip)])
             raise HTTPException(status_code=400, detail=login_res.get("error", "Ошибка входа"))
+        
+        # Успешный вход
+        clean_token = login_res["token"]
+        username_discord = login_res["username"]
+        user_id_discord = login_res["user_id"]
+        
+    # Логика 2: Вход по готовому токену
+    elif payload.token:
+        clean_token = _clean_discord_token(payload.token)
+        if not clean_token:
+            raise HTTPException(status_code=400, detail="Токен не может быть пустым.")
+        
+        tok_score, tok_reasons = _af_token_risk(data, sess["username"], ip, clean_token)
+        af = _af_check_request(
+            request, "token_add", data, username=sess["username"],
+            extra_score=tok_score, extra_reasons=tok_reasons,
+            subject="token:" + str(sess["username"])
+        )
+        _af_hit("token_ip", _af_hash(data, _af_norm_ip(ip)), hashlib.sha256(clean_token.encode()).hexdigest()[:20])
+        
+        token_hash = hashlib.sha256(clean_token.encode("utf-8")).hexdigest()
+        if any(hashlib.sha256(_clean_discord_token(a.get("token", "")).encode("utf-8")).hexdigest() == token_hash for a in data["accounts"]):
+            raise HTTPException(status_code=400, detail="Этот токен уже добавлен.")
+        
+        check_res = await check_discord_token(clean_token)
+        if not check_res["valid"]:
+            _af_hit("token_fail", _af_hash(data, sess["username"]), clean_token[:10])
+            res = _af_record_fail("token:" + str(sess["username"]), "мёртвый токен")
+            _af_log(data, "token_dead", ip, 40, [str(check_res.get("error", ""))[:100]], sess["username"], "token_add")
+            save_storage(data)
+            if res.get("banned"):
+                raise _af_ban_response(AF_BANS[_af_norm_ip(ip)])
+            raise HTTPException(status_code=400, detail=check_res["error"])
+        
+        if any(str(a.get("user_id") or "") == str(check_res.get("user_id")) for a in data["accounts"]):
+            raise HTTPException(status_code=400, detail="Аккаунт Discord с этим user_id уже добавлен в слоты.")
+        
+        username_discord = check_res["username"]
+        user_id_discord = check_res["user_id"]
+        token_hash = hashlib.sha256(clean_token.encode("utf-8")).hexdigest()
+        af_score = int(af.get("score", 0))
+    else:
+        raise HTTPException(status_code=400, detail="Укажите либо email/пароль, либо токен.")
+
+    # Сохранение аккаунта
+    new_acc = {
+        "id": secrets.token_hex(6),
+        "token": clean_token,
+        "token_hash": token_hash if 'token_hash' in locals() else hashlib.sha256(clean_token.encode("utf-8")).hexdigest(),
+        "label": (payload.label or "").strip() or username_discord,
+        "username": username_discord,
+        "user_id": user_id_discord,
+        "status": "valid",
+        "added_at": int(time.time()),
+        "added_by": sess["username"],
+        "added_ip_hash": _af_hash(data, _af_norm_ip(ip)),
+        "af_score": af_score if 'af_score' in locals() else 0,
+        "af_fail_streak": 0,
+        "af_quarantined": False,
+        "af_discord_age_days": round(_af_discord_account_age_days(clean_token) or 0, 1),
+    }
+    data["accounts"].append(new_acc)
+    _af_log(data, "token_add", ip, new_acc["af_score"], ["успешно добавлен"], sess["username"], "token_add")
+    save_storage(data)
+    return {"status": "ok", "af_score": new_acc["af_score"]}
             
         # Успешный вход: используем полученный токен
         clean_token = login_res["token"]
