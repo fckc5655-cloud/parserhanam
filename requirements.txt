@@ -3,4 +3,3 @@ uvicorn
 aiohttp
 pydantic
 playwright
-playwright-stealth
